@@ -27,6 +27,7 @@ import {
   runClaimedReviewerProviderMutation,
   findLatestHumanReviewPolicyDecision,
   findSucceededRoutingDecision,
+  findUnfinishedRoutingDecision,
   ProviderConnectionUnavailableError,
   markActionFailed as persistActionFailed,
   markActionSucceeded as persistActionSucceeded,
@@ -275,8 +276,16 @@ export function createWorkerRoutingServiceFactory(input: WorkerServiceFactoryInp
         async fetchCurrentRevisionApprovals() {
           const reviews = await createAdapter(await requester()).listPullRequestReviews({
             pullRequest: { owner: repository.owner, repo: repository.name, pullNumber: changeRequest.number },
+            strict: true,
           });
           return activeApprovedReviewers(reviews.map(toReviewMetadata));
+        },
+
+        async fetchRequestedReviewers() {
+          return createAdapter(await requester()).listRequestedReviewers({
+            pullRequest: { owner: repository.owner, repo: repository.name, pullNumber: changeRequest.number },
+            humanOnly: true,
+          });
         },
 
         async applyActions(action) {
@@ -343,7 +352,9 @@ export function createWorkerRoutingServiceFactory(input: WorkerServiceFactoryInp
             route,
             selectedReviewers: action.selectedActors,
             requiredApprovalCount: action.requiredApprovalCount,
-            reviews: [],
+            reviews: route === "no_human" ? [] : (await adapter.listPullRequestReviews({
+              pullRequest, strict: true,
+            })).map(toReviewMetadata),
           });
           const checkRun = { owner: repository.owner, repo: repository.name, headSha: action.expectedHeadRevision };
           const policyCheckRunId = await ensureInitialPolicyCheck({
@@ -477,6 +488,27 @@ export function createWorkerRoutingServiceFactory(input: WorkerServiceFactoryInp
           await knownRepository();
           return findSucceededRoutingDecision(input.db, message.workspaceId, job);
         },
+        async findUnfinished(job) {
+          if (job.workspaceId !== message.workspaceId || job.providerConnectionId !== message.providerConnectionId
+            || JSON.stringify(job.changeRequest) !== JSON.stringify(message.changeRequest) || job.routingKey !== message.routingKey) {
+            throw new ProviderConnectionUnavailableError("Unfinished lookup does not match routing job");
+          }
+          await knownRepository();
+          const row = await findUnfinishedRoutingDecision(input.db, message.workspaceId, job);
+          if (!row || row.mode !== "enforce" || (row.action !== "request_human_review" && row.action !== "no_eligible_reviewer")) return null;
+          const risk = readRoutingCommentRisk(row.details);
+          const details = row.details as { routing?: { requestedReviewerCount?: unknown } } | null;
+          const quota = details?.routing?.requestedReviewerCount;
+          if (!risk || risk.classifierVersion !== CLASSIFIER_VERSION || (risk.tier !== "medium" && risk.tier !== "high") || (quota !== 1 && quota !== 2)
+            || !Array.isArray(row.selectedActors) || !row.selectedActors.every((actor): actor is string => typeof actor === "string" && /^@[^@\s/]+$/.test(actor))) {
+            throw new PermanentJobError("Unfinished routing intent is malformed");
+          }
+          return {
+            persisted: { decisionId: row.decisionId, actionStatus: row.actionStatus, actionError: row.actionError, actionAppliedAt: row.actionAppliedAt },
+            mode: row.mode, action: row.action, risk: { ...risk, tier: risk.tier, classifierVersion: CLASSIFIER_VERSION },
+            selectedActors: row.selectedActors, requiredApprovalCount: quota,
+          };
+        },
         async persistWithEvent(decision, event) {
           const persisted = await persistDecisionWithEvent(input.db, message.workspaceId, {
             decision: {
@@ -606,6 +638,7 @@ export function createWorkerRoutingServiceFactory(input: WorkerServiceFactoryInp
         riskTier: "low" | "medium" | "high";
         risk?: Omit<RiskScoringResult, "tier"> & Partial<Pick<RiskScoringResult, "tier">>;
         requiredApprovalCount: number;
+        reviewerShortfall?: number;
         selectedReviewers?: string[];
         reviewersToRequest?: string[];
         noHumanReason?: string;
@@ -626,7 +659,7 @@ export function createWorkerRoutingServiceFactory(input: WorkerServiceFactoryInp
             components: action.risk?.components ?? [],
           },
           requiredApprovalCount: action.requiredApprovalCount,
-          reviewerShortfall: Math.max(action.requiredApprovalCount - (action.selectedReviewers?.length ?? 0), 0),
+          reviewerShortfall: action.reviewerShortfall ?? Math.max(action.requiredApprovalCount - (action.selectedReviewers?.length ?? 0), 0),
           selectedActors: action.selectedReviewers ?? [],
           actorsToRequest: action.reviewersToRequest ?? action.selectedReviewers ?? [],
           ...(action.noHumanReason === undefined ? {} : { noHumanReason: action.noHumanReason }),

@@ -4,6 +4,12 @@ Notable features and fixes are recorded here by release. Dates reflect the tagge
 
 ## Unreleased
 
+## 1.2.1 - 2026-12-01
+
+### Fixed
+
+- Rerouting now counts active human approvals and reuses suitable outstanding reviewer requests, requesting additional reviewers only for uncovered approval slots.
+
 ### Changed
 
 - Clarified first-run self-hosting, GitHub App installation delivery, and verification of the first persisted shadow decision.

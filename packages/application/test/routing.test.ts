@@ -70,6 +70,7 @@ function buildPorts(configuration = effectiveConfiguration("version: 1\nmode: sh
       fetchChangedFiles: vi.fn(async () => [{ path: "README.md", additions: 1, deletions: 0 }]),
       fetchCommitMessages: vi.fn(async () => ["docs: clarify usage"]),
       fetchCurrentRevisionApprovals: vi.fn(async () => []),
+      fetchRequestedReviewers: vi.fn(async () => []),
       applyActions: vi.fn(async () => {}),
     },
     reviewerLoad: vi.fn<RoutingApplicationPorts["reviewerLoad"]>(
@@ -233,6 +234,7 @@ describe("processChangeRequest", () => {
     expect(ports.provider.fetchChangedFiles).not.toHaveBeenCalled();
     expect(ports.provider.fetchCommitMessages).not.toHaveBeenCalled();
     expect(ports.provider.fetchCurrentRevisionApprovals).not.toHaveBeenCalled();
+    expect(ports.provider.fetchRequestedReviewers).not.toHaveBeenCalled();
     expect(ports.availability.findActive).not.toHaveBeenCalled();
     expect(ports.reviewerLoad).not.toHaveBeenCalled();
     const [decision, event] = vi.mocked(ports.decisions.persistWithEvent).mock.calls[0]!;
@@ -427,16 +429,16 @@ ownership:
 
     expect(ports.decisions.persistWithEvent).toHaveBeenCalledWith(
       expect.objectContaining({
-        selectedActors: ["@user-a91f5c"],
         details: expect.objectContaining({
-          routing: expect.objectContaining({ requestedReviewerCount: 2, reviewerShortfall: 1 }),
+          routing: expect.objectContaining({ requestedReviewerCount: 2, reviewerShortfall: 0 }),
         }),
       }),
       expect.any(Function),
     );
     expect(ports.provider.applyActions).toHaveBeenCalledWith(expect.objectContaining({
-      selectedActors: ["@user-a91f5c"],
-      actorsToRequest: ["@user-a91f5c"],
+      action: "request_human_review",
+      selectedActors: [],
+      actorsToRequest: [],
     }));
   });
 
@@ -669,6 +671,100 @@ ${ownership}
     vi.mocked(ports.provider.fetchCurrentRevisionApprovals).mockResolvedValueOnce(["@user-c91e46"]);
   }
   await processChangeRequest(job, ports);
-  expect(ports.provider.applyActions).toHaveBeenCalledWith(expect.objectContaining({ action: "no_eligible_reviewer", requiredApprovalCount: 2, reviewerShortfall: 2 }));
+  expect(ports.provider.applyActions).toHaveBeenCalledWith(expect.objectContaining({ action: "no_eligible_reviewer", requiredApprovalCount: 2, reviewerShortfall: reason === "already approved" ? 1 : 2 }));
   expect(ports.enqueueReviewPolicy).toHaveBeenCalledOnce();
  });
+
+it("retains only available configured pending requests while counting absent external approvals", async () => {
+  const ports = buildPorts(effectiveConfiguration(`version: 1
+mode: enforce
+routing: { high_risk_reviewers: 2 }
+risk:
+  paths: [{ pattern: README.md, weight: 100, tag: docs }]
+ownership:
+  fallback_reviewers: ["@alice", "@bob"]
+`));
+  vi.mocked(ports.provider.fetchCurrentRevisionApprovals).mockResolvedValue(["EXTERNAL", "@external"]);
+  vi.mocked(ports.provider.fetchRequestedReviewers).mockResolvedValue(["@Alice", "ALICE", "@bob", "@unknown", "@user-c91e46"]);
+  vi.mocked(ports.availability.findActive).mockResolvedValue([{ externalActorId: "alice", startAt: new Date("2026-08-26"), endAt: new Date("2026-08-28") }]);
+  await processChangeRequest(job, ports);
+  expect(ports.provider.applyActions).toHaveBeenCalledWith(expect.objectContaining({ selectedActors: ["@bob"], actorsToRequest: [], requiredApprovalCount: 2, reviewerShortfall: 0 }));
+  expect(ports.decisions.persistWithEvent).toHaveBeenCalledWith(expect.objectContaining({
+    selectedActors: ["@bob"], details: expect.objectContaining({ existingApprovedReviewers: ["@external"], existingRequestedReviewers: ["@alice", "@bob", "@unknown", "@user-c91e46"] }),
+  }), expect.any(Function));
+});
+it("does not persist a decision when the pending request read fails", async () => {
+  const ports = buildPorts(effectiveConfiguration('version: 1\nrisk:\n  paths: [{ pattern: README.md, weight: 100, tag: docs }]\n'));
+  vi.mocked(ports.provider.fetchRequestedReviewers).mockRejectedValue(new Error("request state unavailable"));
+  await expect(processChangeRequest(job, ports)).rejects.toThrow("request state unavailable");
+  expect(ports.decisions.persistWithEvent).not.toHaveBeenCalled();
+});
+
+it("records a retained pending cohort in shadow mode without applying provider actions", async () => {
+  const ports = buildPorts(effectiveConfiguration(`version: 1
+mode: shadow
+risk:
+  paths: [{ pattern: README.md, weight: 30, tag: docs }]
+ownership:
+  fallback_reviewers: ["@alice"]
+`));
+  vi.mocked(ports.provider.fetchRequestedReviewers).mockResolvedValue(["@alice"]);
+  await processChangeRequest(job, ports);
+  expect(ports.decisions.persistWithEvent).toHaveBeenCalledWith(expect.objectContaining({ selectedActors: ["@alice"], details: expect.objectContaining({ routing: expect.objectContaining({ reviewersToRequest: [] }) }) }), expect.any(Function));
+  expect(ports.provider.applyActions).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("retries the same routing identity without rewriting its event (new approvals: %s)", async newApprovals => {
+  const ports = buildPorts(effectiveConfiguration(`version: 1
+mode: enforce
+routing: { high_risk_reviewers: 2 }
+risk:
+  paths: [{ pattern: README.md, weight: 100, tag: docs }]
+ownership:
+  rules: [{ paths: [README.md], reviewers: ["@z-owner"] }]
+  fallback_reviewers: ["@a-fallback"]
+`));
+  let pending: string[] = [];
+  let originalEvent: unknown;
+  let intent: import("../src/routing").UnfinishedRoutingIntent | null = null;
+  ports.decisions.findUnfinished = vi.fn(async () => intent);
+  let originalCohort: string[] | undefined;
+  const persisted = { decisionId: "decision-retry", actionStatus: "pending" as const, actionError: null, actionAppliedAt: null, occurredAt: new Date("2026-08-27T09:59:00Z") };
+  ports.decisions.persistWithEvent = vi.fn(async (decision, event) => {
+    const nextEvent = event(persisted);
+    if (originalEvent !== undefined) {
+      // The durable outbox requires exact equality on replay, including cohort order.
+      expect(nextEvent).toEqual(originalEvent);
+      expect(decision.selectedActors).toEqual(originalCohort);
+    } else {
+      originalEvent = nextEvent;
+      originalCohort = decision.selectedActors;
+      const details = decision.details as { risk: import("@triagepilot/core").RiskScoringResult };
+      intent = { persisted, mode: "enforce", action: "request_human_review", risk: details.risk, selectedActors: decision.selectedActors ?? [], requiredApprovalCount: 2 };
+    }
+    return persisted;
+  });
+  ports.provider.fetchRequestedReviewers = vi.fn(async () => pending);
+  ports.provider.applyActions = vi.fn(async action => { pending.push(...action.actorsToRequest); });
+  vi.mocked(ports.enqueueReviewPolicy).mockRejectedValueOnce(new Error("enqueue failed"));
+  await expect(processChangeRequest(job, ports)).rejects.toThrow("enqueue failed");
+  if (newApprovals) vi.mocked(ports.provider.fetchCurrentRevisionApprovals).mockResolvedValue(["@external-one", "@external-two"]);
+  await expect(processChangeRequest(job, ports)).resolves.toMatchObject({ actionStatus: "succeeded" });
+  expect(ports.decisions.persistWithEvent).toHaveBeenCalledOnce();
+  expect(vi.mocked(ports.provider.applyActions).mock.calls.map(([action]) => action.actorsToRequest)).toEqual([["@z-owner", "@a-fallback"], []]);
+});
+
+it("does not replay an unfinished enforce intent under current shadow configuration", async () => {
+  const ports = buildPorts(effectiveConfiguration(`version: 1
+mode: shadow
+risk:
+  paths: [{ pattern: README.md, weight: 100, tag: docs }]
+`));
+  ports.decisions.findUnfinished = vi.fn(async () => ({
+    persisted: { decisionId: "unfinished", actionStatus: "failed", actionError: "temporary", actionAppliedAt: null },
+    mode: "enforce", action: "request_human_review", requiredApprovalCount: 2,
+    risk: { classifierVersion: "risk-v3", tier: "high", score: 100, components: [] }, selectedActors: ["@alice"],
+  }));
+  await processChangeRequest(job, ports);
+  expect(ports.provider.applyActions).not.toHaveBeenCalled();
+});

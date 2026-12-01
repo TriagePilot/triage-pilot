@@ -413,6 +413,7 @@ describe.runIf(Boolean(process.env.TEST_DATABASE_URL))("worker routing runtime s
 });
 
 const policyCheckRequester = async (route: string, parameters: Record<string, unknown>) => {
+  if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") return { data: { users: [], teams: [] } };
   if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}") {
     return { data: { state: "open", draft: false, base: { sha: "base-123", ref: "main" }, head: { sha: "abc123", ref: "feature" } } };
   }
@@ -618,6 +619,7 @@ it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([
       }
       if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/files") return { data: [{ filename: "README.md", additions: 1, deletions: 0 }] };
       if (route === "GET /repos/{owner}/{repo}/commits/{ref}/check-runs") return { data: { check_runs: [] } };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") return { data: { users: [], teams: [] } };
       if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/commits" || route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews" || route === "GET /repos/{owner}/{repo}/issues/{issue_number}/comments" || route === "GET /repos/{owner}/{repo}/issues/{issue_number}/labels") return { data: [] };
       if (route === "POST /repos/{owner}/{repo}/check-runs") return { data: { id: params.name === "triagepilot/human-review-policy" ? 71 : 72 } };
       if (route.startsWith("POST ")) return { data: {} };
@@ -685,7 +687,8 @@ it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([
     const request = vi.fn(async (route: string, params: Record<string, unknown>) => {
       if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}") return { data: { state: "open", draft: false, head: { sha: "abc123", ref: "feature" }, base: { sha: "base-123", ref: "main" }, user: { login: "author" } } };
       if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/files") return { data: [{ filename: "src/change.ts", additions: 1, deletions: 0 }] };
-      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews") return { data: activeApprovals.map(login => ({ user: { login, type: "User" }, state: "APPROVED", submitted_at: "2026-11-13T10:00:00Z" })) };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") return { data: { users: [], teams: [] } };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews") return { data: activeApprovals.map(login => ({ user: { login, type: "User" }, state: "APPROVED", commit_id: "abc123", submitted_at: "2026-11-13T10:00:00Z" })) };
       if (route === "GET /repos/{owner}/{repo}/commits/{ref}/check-runs") return { data: { check_runs: checks } };
       if (route === "GET /repos/{owner}/{repo}/issues/{issue_number}/comments") return { data: comments };
       if (route === "GET /repos/{owner}/{repo}/issues/{issue_number}/labels" || route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/commits") return { data: [] };
@@ -709,15 +712,16 @@ it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([
     }) })(scopedMessage);
     await processRoutingJob(scopedMessage, services);
     const latest = await db.selectFrom("routing_decisions").selectAll().where("id", "!=", historical.decisionId).executeTakeFirstOrThrow();
-    expect(latest.details).toMatchObject({ routing: { requestedReviewerCount: quota, reviewerShortfall: quota - (approvals.length ? 0 : pool.length) } });
-    expect(latest.action).toBe(pool.length && !approvals.length ? "request_human_review" : "no_eligible_reviewer");
+    expect(latest.details).toMatchObject({ routing: { requestedReviewerCount: quota, reviewerShortfall: Math.max(quota - approvals.length - pool.length, 0) } });
+    expect(latest.action).toBe(pool.length || approvals.length >= quota ? "request_human_review" : "no_eligible_reviewer");
     if (mode === "shadow") {
       expect(request.mock.calls.every(([route]) => route.startsWith("GET "))).toBe(true);
       expect(await db.selectFrom("jobs").select("id").where("id", "!=", sourceJob.id).execute()).toEqual([]);
       return;
     }
     expect(comments).toHaveLength(1);
-    expect(comments[0]!.body).toContain(`**${quota} human approval`);
+    if (approvals.length < quota) expect(comments[0]!.body).toContain(`**${quota} human approval`);
+    else expect(comments[0]!.body).not.toContain("Manual review required");
     const queued = await db.selectFrom("jobs").select("payload").where("kind", "=", "evaluate_human_review_policy").executeTakeFirstOrThrow();
     const policy = queued.payload as Parameters<typeof processHumanReviewPolicyJob>[0];
     await processHumanReviewPolicyJob(policy, createWorkerHumanReviewPolicyServiceFactory(input)(policy));
@@ -732,5 +736,53 @@ it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([
     }
     expect(currentCheck()).toMatchObject({ status: "completed", conclusion: "success", external_id: latest.id });
     expect(await db.selectFrom("routing_decisions").select(["policy_check_state", "policy_check_run_id"]).where("id", "=", historical.decisionId).executeTakeFirstOrThrow()).toEqual({ policy_check_state: "failure", policy_check_run_id: "70" });
+  });
+});
+
+it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([false, true])("retries an accepted reviewer request with immutable decision evidence (new approvals: %s)", async newApprovals => {
+  await withPostgresTestDatabase(async db => {
+    const workspaceId = await ensureLocalWorkspace(db);
+    const connection = await db.insertInto("provider_connections").values({ workspace_id: workspaceId, provider: "github", external_connection_id: "99", workspace_login: "acme", account_type: "Organization", status: "active", permissions: {} }).returning("id").executeTakeFirstOrThrow();
+    await db.insertInto("repositories").values({ workspace_id: workspaceId, provider: "github", provider_connection_id: connection.id, external_repository_id: "101", owner: "acme", name: "api", default_branch: "main", config_state: "valid" }).execute();
+    const scoped = { ...message, workspaceId, providerConnectionId: connection.id };
+    await db.insertInto("jobs").values({ workspace_id: workspaceId, provider: "github", provider_connection_id: connection.id, external_installation_id: "99", external_repository_id: "101", kind: "process_pull_request", payload: scoped, idempotency_key: scoped.routingKey }).execute();
+    const pending = new Set<string>();
+    let approvals: string[] = [];
+    const request = vi.fn(async (route: string, params: Record<string, unknown>) => {
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}") return { data: { state: "open", draft: false, head: { sha: "abc123", ref: "feature" }, base: { sha: "base-123", ref: "main" }, user: { login: "author" } } };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/files") return { data: [{ filename: "src/change.ts", additions: 1, deletions: 0 }] };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/commits") return { data: [] };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") return { data: { users: [...pending].map(login => ({ login, type: "User" })), teams: [] } };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews") return { data: approvals.map(login => ({ user: { login, type: "User" }, state: "APPROVED", commit_id: "abc123", submitted_at: "2026-11-13T10:00:00Z" })) };
+      if (route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") {
+        for (const actor of params.reviewers as string[]) pending.add(actor);
+      }
+      if (route.startsWith("PATCH ")) return { data: {} };
+      return policyCheckRequester(route, params);
+    });
+    const factory = createWorkerRoutingServiceFactory({ db, github: { appId: "123", privateKey: "test-key" }, createRequester: async () => ({ request }), createConfigurationSource: () => ({
+      async loadOrganization() { return null; },
+      async loadRepository() { return { content: `mode: enforce
+routing: { high_risk_reviewers: 2 }
+risk:
+  paths: [{ pattern: "src/**", weight: 100, tag: code }]
+ownership:
+  rules: [{ paths: ["src/**"], reviewers: ["@z-owner"] }]
+  fallback_reviewers: ["@a-fallback"]
+`, path: ".triagepilot.yml", revision: "base-123" }; },
+    }) });
+    const first = factory(scoped);
+    first.enqueueReviewPolicy = vi.fn(async () => { throw new Error("enqueue failed"); });
+    await expect(processRoutingJob(scoped, first)).rejects.toThrow("enqueue failed");
+    const before = await db.selectFrom("routing_decisions").select(["id", "selected_reviewers", "details"]).executeTakeFirstOrThrow();
+    const event = await db.selectFrom("decision_outbox").selectAll().executeTakeFirstOrThrow();
+    expect(before.selected_reviewers).toEqual(["@z-owner", "@a-fallback"]);
+    if (newApprovals) approvals = ["external-one", "external-two"];
+    await processRoutingJob(scoped, factory(scoped));
+    expect(await db.selectFrom("routing_decisions").select(["id", "selected_reviewers", "details"]).executeTakeFirstOrThrow()).toEqual(before);
+    expect(await db.selectFrom("decision_outbox").selectAll().executeTakeFirstOrThrow()).toEqual(event);
+    expect(await db.selectFrom("routing_decisions").select("action_status").executeTakeFirstOrThrow()).toEqual({ action_status: "succeeded" });
+    expect(request.mock.calls.filter(([route]) => route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers")).toHaveLength(1);
+    expect(request.mock.calls.filter(([route]) => route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews")).toHaveLength(0);
   });
 });

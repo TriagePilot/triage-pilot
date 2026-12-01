@@ -3,8 +3,8 @@ import { readFile, readdir } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 
 describe("release workflow guardrails", () => {
-  it("keeps the v1.2.0 release version synchronized across publishable artifacts", async () => {
-    const expectedVersion = "1.2.0";
+  it("keeps the v1.2.1 release version synchronized across publishable artifacts", async () => {
+    const expectedVersion = "1.2.1";
     const packageDirectories = ["contracts", "config", "core", "application", "db", "provider-github", "ui"];
     const rootManifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
     const dockerfile = await readFile(new URL("../Dockerfile", import.meta.url), "utf8");

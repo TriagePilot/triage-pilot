@@ -846,6 +846,7 @@ describe("runWorkerOnce", () => {
         fetchChangedFiles: vi.fn(async () => []),
         fetchCommitMessages: vi.fn(async () => []),
         fetchCurrentRevisionApprovals: vi.fn(async () => []),
+        fetchRequestedReviewers: vi.fn(async () => []),
         applyActions: vi.fn(async (input) => {
           if (input.expectedHeadRevision === "abc123") {
             throw new PermanentJobError("pull request head changed before enforce actions");

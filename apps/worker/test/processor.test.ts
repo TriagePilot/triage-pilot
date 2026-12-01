@@ -75,6 +75,7 @@ describe("processRoutingJob", () => {
         fetchChangedFiles: vi.fn(async () => []),
         fetchCommitMessages: vi.fn(async () => []),
         fetchCurrentRevisionApprovals: vi.fn(async () => []),
+        fetchRequestedReviewers: vi.fn(async () => []),
         applyActions: vi.fn(async () => {}),
       },
       reviewerLoad: vi.fn(async () => ({})),

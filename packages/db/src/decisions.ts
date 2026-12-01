@@ -636,17 +636,26 @@ function legacyConfigHash(details: unknown): string {
 
 /** Completed replay lookup is constrained to the current authorized repository identity. */
 export async function findSucceededRoutingDecision(db: Kysely<Database>, workspaceId: WorkspaceId, job: RoutingJobPayload): Promise<{ decisionId: string; mode: RepositoryMode; actionStatus: "succeeded" } | null> {
+  const row = await findScopedRoutingDecision(db, workspaceId, job, ["succeeded"]);
+  return row ? { decisionId: row.decisionId, mode: row.mode, actionStatus: "succeeded" } : null;
+}
+
+export async function findUnfinishedRoutingDecision(db: Kysely<Database>, workspaceId: WorkspaceId, job: RoutingJobPayload) {
+  return findScopedRoutingDecision(db, workspaceId, job, ["pending", "failed"]);
+}
+
+async function findScopedRoutingDecision(db: Kysely<Database>, workspaceId: WorkspaceId, job: RoutingJobPayload, statuses: ActionStatus[]) {
   if (workspaceId !== job.workspaceId) return null;
   const row = await db.selectFrom("routing_decisions")
     .innerJoin("repositories", join => join.onRef("repositories.id", "=", "routing_decisions.repository_id").onRef("repositories.workspace_id", "=", "routing_decisions.workspace_id"))
     .innerJoin("provider_connections", join => join.onRef("provider_connections.id", "=", "repositories.provider_connection_id").onRef("provider_connections.workspace_id", "=", "repositories.workspace_id").onRef("provider_connections.provider", "=", "repositories.provider"))
-    .select(["routing_decisions.id as decisionId", "routing_decisions.mode"])
+    .select(["routing_decisions.id as decisionId", "routing_decisions.mode", "routing_decisions.action", "routing_decisions.action_status as actionStatus", "routing_decisions.action_error as actionError", "routing_decisions.action_applied_at as actionAppliedAt", "routing_decisions.selected_reviewers as selectedActors", "routing_decisions.details"])
     .where("routing_decisions.workspace_id", "=", workspaceId)
     .where("routing_decisions.routing_key", "=", job.routingKey)
     .where("routing_decisions.change_request_id", "=", job.changeRequest.externalId)
     .where("routing_decisions.pull_number", "=", job.changeRequest.number)
     .where("routing_decisions.head_sha", "=", job.changeRequest.headRevision)
-    .where("routing_decisions.action_status", "=", "succeeded")
+    .where("routing_decisions.action_status", "in", statuses)
     .where("repositories.provider", "=", job.changeRequest.repository.provider)
     .where("repositories.external_repository_id", "=", job.changeRequest.repository.externalId)
     .where("repositories.owner", "=", job.changeRequest.repository.owner)
@@ -661,5 +670,5 @@ export async function findSucceededRoutingDecision(db: Kysely<Database>, workspa
       .whereRef("provider_connection_revocations.provider", "=", "provider_connections.provider")
       .whereRef("provider_connection_revocations.external_connection_id", "=", "provider_connections.external_connection_id"))))
     .executeTakeFirst();
-  return row ? { ...row, actionStatus: "succeeded" } : null;
+  return row ?? null;
 }

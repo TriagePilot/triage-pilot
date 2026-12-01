@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { decideRouting } from "@triagepilot/core";
 
 import {
   activateReviewerAbsence,
@@ -1565,4 +1566,22 @@ it.each(["complete", "fallback"] as const)("preserves %s no-replacement selectio
   expect(ports.availability.persistReplacement).toHaveBeenCalledTimes(1);
   expect(ports.reviewerBacklog).toHaveBeenCalledTimes(1);
   expect(ports.provider.reconcileReviewRequest).not.toHaveBeenCalled();
+});
+
+it("replaces a reviewer retained from an outstanding request on a rerun", async () => {
+  const routing = decideRouting({
+    risk: { score: 45, tier: "medium" }, author: providerState.authorActor,
+    eligibleReviewers: candidate.originalEligibleActors,
+    preferredReviewers: candidate.originalPreferredActors,
+    existingRequestedReviewers: [activation.externalActorId],
+    load: { [activation.externalActorId]: 999 }, highRiskReviewers: 2, selectionKey: "acme/api#7",
+  });
+  expect(routing.reviewersToRequest).toEqual([]);
+  expect(routing.selectedReviewers).toEqual([activation.externalActorId]);
+  const ports = buildPorts();
+  vi.mocked(ports.availability.loadActivation).mockResolvedValue({
+    ...activation, candidates: [{ ...candidate, selectedActors: routing.selectedReviewers, requestedReviewerCount: routing.requestedReviewerCount }],
+  });
+  await expect(activateReviewerAbsence(job, ports)).resolves.toMatchObject({ status: "completed", results: [{ outcome: "replaced", replacementActor: "@user-c91e46" }] });
+  expect(ports.provider.reconcileReviewRequest).toHaveBeenCalledWith(expect.objectContaining({ unavailableActor: activation.externalActorId, replacementActor: "@user-c91e46" }));
 });

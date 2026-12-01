@@ -953,3 +953,32 @@ it.each(["ignored", "high"] as const)("synchronizes %s and removes only stale ma
   expect(request).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", expect.objectContaining({ labels: [tier === "ignored" ? "triagepilot:ignored" : "triagepilot:risk-high"] }));
   if (tier === "ignored") expect(request).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/labels", expect.objectContaining({ name: "triagepilot:ignored", color: "ededed", description: "TriagePilot review bypassed by branch exclusion." }));
 });
+
+describe("routing reviewer state", () => {
+  it("includes only individual humans when requested and preserves the default reader", async () => {
+    const request = vi.fn(async () => ({ data: { users: [
+      { login: "Alice", type: "User" }, { login: "alice", type: "User" }, { login: "helper[bot]", type: "Bot" },
+    ], teams: [{ slug: "owners" }] } }));
+    const adapter = new GitHubAdapter({ request } as never);
+    const pullRequest = { owner: "acme", repo: "api", pullNumber: 7 };
+    await expect(adapter.listRequestedReviewers({ pullRequest, humanOnly: true })).resolves.toEqual(["@alice"]);
+    await expect(adapter.listRequestedReviewers({ pullRequest })).resolves.toEqual(["@alice", "@helper[bot]"]);
+  });
+  it("rejects unknown reviewer identity types for human coverage", async () => {
+    const adapter = new GitHubAdapter({ request: async () => ({ data: { users: [{ login: "alice" }] } }) } as never);
+    await expect(adapter.listRequestedReviewers({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, humanOnly: true })).rejects.toThrow("malformed");
+  });
+  it.each([{ bad: true }, [{ user: { login: "alice" }, state: "APPROVED" }]])("rejects malformed strict review state", async data => {
+    const adapter = new GitHubAdapter({ request: async () => ({ data }) } as never);
+    await expect(adapter.listPullRequestReviews({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, strict: true })).rejects.toThrow("malformed");
+  });
+});
+
+it("accepts unsubmitted pending reviews without submitted_at in strict routing reads", async () => {
+  const adapter = new GitHubAdapter({ request: async () => ({ data: [{
+    user: { login: "alice", type: "User" }, state: "PENDING", commit_id: "head-1",
+  }] }) } as never);
+  await expect(adapter.listPullRequestReviews({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, strict: true })).resolves.toEqual([
+    { userLogin: "alice", userType: "User", state: "PENDING", commitId: "head-1", submittedAt: null },
+  ]);
+});

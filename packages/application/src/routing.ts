@@ -91,6 +91,15 @@ export type RoutingActionInput = {
   | ({ action: "policy_approval" } & BranchExclusionAssessment)
 );
 
+export interface UnfinishedRoutingIntent {
+  persisted: PersistedDecision;
+  mode: "enforce";
+  action: "request_human_review" | "no_eligible_reviewer";
+  risk: RiskScoringResult;
+  selectedActors: ExternalActorId[];
+  requiredApprovalCount: 1 | 2;
+}
+
 export interface RoutingApplicationPorts {
   resolveConfiguration(job: RoutingJobPayload): Promise<EffectiveConfigurationResult>;
   provider: {
@@ -103,6 +112,7 @@ export interface RoutingApplicationPorts {
     fetchChangedFiles(job: RoutingJobPayload): Promise<ChangedFileMetadata[]>;
     fetchCommitMessages(job: RoutingJobPayload): Promise<string[]>;
     fetchCurrentRevisionApprovals(job: RoutingJobPayload): Promise<ExternalActorId[]>;
+    fetchRequestedReviewers(job: RoutingJobPayload): Promise<ExternalActorId[]>;
     applyActions(input: RoutingActionInput): Promise<void>;
   };
   resolveTrackedPullRequest?(job: RoutingJobPayload): Promise<TrackedPullRequest>;
@@ -117,6 +127,7 @@ export interface RoutingApplicationPorts {
     }): Promise<ReviewerAbsenceWindow[]>;
   };
   decisions: {
+    findUnfinished?(job: RoutingJobPayload): Promise<UnfinishedRoutingIntent | null>;
     findCompleted?(job: RoutingJobPayload): Promise<{ decisionId: string; mode: RepositoryMode; actionStatus: "succeeded" } | null>;
     persistWithEvent(input: DecisionInput, event: DecisionEventFactory): Promise<PersistedDecision>;
     markActionSucceeded(decisionId: string, at: Date): Promise<void>;
@@ -257,9 +268,17 @@ export async function processChangeRequest(
     commitMessages,
     config: config.risk,
   });
-  const existingApprovedReviewers = risk.tier === "low"
-    ? []
-    : await ports.provider.fetchCurrentRevisionApprovals(job);
+  const [approvals, requests] = risk.tier === "low"
+    ? [[], []]
+    : await Promise.all([
+      ports.provider.fetchCurrentRevisionApprovals(job),
+      ports.provider.fetchRequestedReviewers(job),
+    ]);
+  const normalizeActors = (actors: ExternalActorId[]) => availableActorsAt({
+    actors, absences: [], now: availabilityEvaluatedAt,
+  }).sort();
+  const existingApprovedReviewers = normalizeActors(approvals);
+  const existingRequestedReviewers = normalizeActors(requests);
   let loadObservation: ReviewerLoadObservation | undefined;
   let load: Record<string, number> = {};
   if (ports.reviewerBacklog && risk.tier !== "low") {
@@ -280,6 +299,7 @@ export async function processChangeRequest(
     preferredReviewers: availablePreferredReviewers,
     eligibleReviewers: availableEligibleReviewers,
     existingApprovedReviewers,
+    existingRequestedReviewers,
     load,
     highRiskReviewers: config.routing.highRiskReviewers,
     selectionKey: `${job.changeRequest.repository.owner}/${job.changeRequest.repository.name}#${job.changeRequest.number}`,
@@ -297,6 +317,8 @@ export async function processChangeRequest(
       changeRequestNumber: job.changeRequest.number,
       risk,
       ownership,
+      existingApprovedReviewers,
+      existingRequestedReviewers,
       availability: {
         evaluatedAt: availabilityEvaluatedAt.toISOString(),
         excludedReviewers,
@@ -308,6 +330,29 @@ export async function processChangeRequest(
   if (routing.selectedReviewers.length > 0) decision.selectedActors = routing.selectedReviewers;
   if (routing.noHumanReason !== undefined) decision.noHumanReason = routing.noHumanReason;
 
+  const unfinished = config.mode === "enforce" && risk.tier !== "low"
+    ? await ports.decisions.findUnfinished?.(job)
+    : null;
+  if (unfinished) {
+    // A retry resumes the recorded intent. A fresh operator identity gets a new
+    // decision; changed live coverage must never rewrite an existing outbox event.
+    const author = normalizeActors([metadata.author])[0];
+    const approved = new Set(existingApprovedReviewers.filter(actor => actor !== author));
+    const eligible = new Set(availableEligibleReviewers.filter(actor => actor !== author && !approved.has(actor)));
+    const pending = new Set(existingRequestedReviewers.filter(actor => eligible.has(actor)));
+    const uncovered = Math.max(unfinished.requiredApprovalCount - approved.size - pending.size, 0);
+    const reviewersToRequest = unfinished.selectedActors
+      .filter(actor => eligible.has(actor) && !pending.has(actor))
+      .slice(0, uncovered);
+    return persistAndApply(job, ports, { ...decision, mode: unfinished.mode }, {
+      ...routing,
+      action: unfinished.action,
+      requestedReviewerCount: unfinished.requiredApprovalCount,
+      selectedReviewers: unfinished.selectedActors,
+      reviewersToRequest,
+      reviewerShortfall: uncovered - reviewersToRequest.length,
+    }, { risk: unfinished.risk }, unfinished.persisted);
+  }
   return persistAndApply(job, ports, decision, routing, { risk });
 }
 
@@ -317,9 +362,10 @@ async function persistAndApply(
   decision: DecisionInput,
   routing: RoutingDecision,
   assessment: { risk: RiskScoringResult; branchExclusion?: never } | BranchExclusionAssessment,
+  existing?: PersistedDecision,
 ): Promise<RoutingOutcome> {
   const { mode } = decision;
-  const persisted = await ports.decisions.persistWithEvent(
+  const persisted = existing ?? await ports.decisions.persistWithEvent(
     decision,
     ({ decisionId, occurredAt }) => decisionEvent({
       job,
@@ -378,7 +424,7 @@ async function persistAndApply(
       );
       throw error;
     }
-    if (persisted.actionStatus === "pending") {
+    if (persisted.actionStatus === "pending" || persisted.actionStatus === "failed") {
       await ports.decisions.markActionSucceeded(persisted.decisionId, ports.clock.now());
       actionStatus = "succeeded";
     }
