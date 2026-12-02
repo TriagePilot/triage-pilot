@@ -183,6 +183,17 @@ export async function processChangeRequest(
   if (metadata.currentHeadRevision !== job.changeRequest.headRevision) {
     return { status: "skipped", reason: "stale_revision" };
   }
+  const unfinished = await ports.decisions.findUnfinished?.(job);
+  if (unfinished && config.mode === "shadow") {
+    // The job can complete without applying the old enforce intent or rewriting
+    // its immutable evidence. Preserve the historical action outcome as well.
+    return {
+      status: "decided",
+      decisionId: unfinished.persisted.decisionId,
+      mode: "shadow",
+      actionStatus: unfinished.persisted.actionStatus,
+    };
+  }
   let branchExclusion: BranchExclusion | undefined;
   if (config.routing.excludeTargetBranches.includes(metadata.targetBranch)) {
     branchExclusion = { type: "target_branch", branch: metadata.targetBranch, matchingRule: metadata.targetBranch };
@@ -330,10 +341,7 @@ export async function processChangeRequest(
   if (routing.selectedReviewers.length > 0) decision.selectedActors = routing.selectedReviewers;
   if (routing.noHumanReason !== undefined) decision.noHumanReason = routing.noHumanReason;
 
-  const unfinished = config.mode === "enforce" && risk.tier !== "low"
-    ? await ports.decisions.findUnfinished?.(job)
-    : null;
-  if (unfinished) {
+  if (unfinished && risk.tier !== "low") {
     // A retry resumes the recorded intent. A fresh operator identity gets a new
     // decision; changed live coverage must never rewrite an existing outbox event.
     const author = normalizeActors([metadata.author])[0];

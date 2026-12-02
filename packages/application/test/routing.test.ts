@@ -754,17 +754,24 @@ ownership:
   expect(vi.mocked(ports.provider.applyActions).mock.calls.map(([action]) => action.actorsToRequest)).toEqual([["@z-owner", "@a-fallback"], []]);
 });
 
-it("does not replay an unfinished enforce intent under current shadow configuration", async () => {
+it.each(["pending", "failed"] as const)("preserves an unfinished %s enforce intent under current shadow configuration", async actionStatus => {
   const ports = buildPorts(effectiveConfiguration(`version: 1
 mode: shadow
 risk:
   paths: [{ pattern: README.md, weight: 100, tag: docs }]
 `));
   ports.decisions.findUnfinished = vi.fn(async () => ({
-    persisted: { decisionId: "unfinished", actionStatus: "failed", actionError: "temporary", actionAppliedAt: null },
+    persisted: { decisionId: "unfinished", actionStatus, actionError: null, actionAppliedAt: null },
     mode: "enforce", action: "request_human_review", requiredApprovalCount: 2,
     risk: { classifierVersion: "risk-v3", tier: "high", score: 100, components: [] }, selectedActors: ["@alice"],
   }));
-  await processChangeRequest(job, ports);
+  await expect(processChangeRequest(job, ports)).resolves.toEqual({
+    status: "decided", decisionId: "unfinished", mode: "shadow", actionStatus,
+  });
+  expect(ports.decisions.findUnfinished).toHaveBeenCalledOnce();
+  expect(ports.decisions.persistWithEvent).not.toHaveBeenCalled();
+  expect(ports.decisions.markActionSucceeded).not.toHaveBeenCalled();
+  expect(ports.decisions.markActionFailed).not.toHaveBeenCalled();
   expect(ports.provider.applyActions).not.toHaveBeenCalled();
+  expect(ports.enqueueReviewPolicy).not.toHaveBeenCalled();
 });

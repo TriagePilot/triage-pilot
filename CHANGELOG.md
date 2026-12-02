@@ -6,6 +6,7 @@ Notable features and fixes are recorded here by release. Dates reflect the tagge
 
 ### Fixed
 
+- Safely complete unfinished enforce retries when current configuration is shadow, without GitHub writes or rewriting the original decision and event.
 - Ignore historical GitHub reviews with deleted authors when reading approvals, so valid null authors do not block routing or reviewer replacement.
 
 ## 1.2.1 - 2026-12-01

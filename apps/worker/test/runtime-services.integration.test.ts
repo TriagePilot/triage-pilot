@@ -739,7 +739,14 @@ it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([
   });
 });
 
-it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([false, true])("retries an accepted reviewer request with immutable decision evidence (new approvals: %s)", async newApprovals => {
+it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([
+  { newApprovals: false, retryMode: "enforce", retryStatus: "failed", shadowRoute: "high" },
+  { newApprovals: true, retryMode: "enforce", retryStatus: "failed", shadowRoute: "high" },
+  { newApprovals: false, retryMode: "shadow", retryStatus: "failed", shadowRoute: "high" },
+  { newApprovals: false, retryMode: "shadow", retryStatus: "pending", shadowRoute: "high" },
+  { newApprovals: false, retryMode: "shadow", retryStatus: "failed", shadowRoute: "low" },
+  { newApprovals: false, retryMode: "shadow", retryStatus: "failed", shadowRoute: "excluded" },
+] as const)("retries an accepted reviewer request with immutable evidence ($retryStatus → $retryMode/$shadowRoute; new approvals: $newApprovals)", async ({ newApprovals, retryMode, retryStatus, shadowRoute }) => {
   await withPostgresTestDatabase(async db => {
     const workspaceId = await ensureLocalWorkspace(db);
     const connection = await db.insertInto("provider_connections").values({ workspace_id: workspaceId, provider: "github", external_connection_id: "99", workspace_login: "acme", account_type: "Organization", status: "active", permissions: {} }).returning("id").executeTakeFirstOrThrow();
@@ -760,12 +767,13 @@ it.runIf(Boolean(process.env.TEST_DATABASE_URL)).each([false, true])("retries an
       if (route.startsWith("PATCH ")) return { data: {} };
       return policyCheckRequester(route, params);
     });
+    let mode: "enforce" | "shadow" = "enforce";
     const factory = createWorkerRoutingServiceFactory({ db, github: { appId: "123", privateKey: "test-key" }, createRequester: async () => ({ request }), createConfigurationSource: () => ({
       async loadOrganization() { return null; },
-      async loadRepository() { return { content: `mode: enforce
-routing: { high_risk_reviewers: 2 }
+      async loadRepository() { return { content: `mode: ${mode}
+routing: { high_risk_reviewers: 2${mode === "shadow" && shadowRoute === "excluded" ? ", exclude_target_branches: [main]" : ""} }
 risk:
-  paths: [{ pattern: "src/**", weight: 100, tag: code }]
+  paths: [{ pattern: "src/**", weight: ${mode === "shadow" && shadowRoute === "low" ? 0 : 100}, tag: code }]
 ownership:
   rules: [{ paths: ["src/**"], reviewers: ["@z-owner"] }]
   fallback_reviewers: ["@a-fallback"]
@@ -774,14 +782,26 @@ ownership:
     const first = factory(scoped);
     first.enqueueReviewPolicy = vi.fn(async () => { throw new Error("enqueue failed"); });
     await expect(processRoutingJob(scoped, first)).rejects.toThrow("enqueue failed");
-    const before = await db.selectFrom("routing_decisions").select(["id", "selected_reviewers", "details"]).executeTakeFirstOrThrow();
+    if (retryStatus === "pending") await db.updateTable("routing_decisions").set({ action_status: "pending", action_error: null, action_failed_at: null }).execute();
+    const before = await db.selectFrom("routing_decisions").selectAll().executeTakeFirstOrThrow();
     const event = await db.selectFrom("decision_outbox").selectAll().executeTakeFirstOrThrow();
     expect(before.selected_reviewers).toEqual(["@z-owner", "@a-fallback"]);
     if (newApprovals) approvals = ["external-one", "external-two"];
-    await processRoutingJob(scoped, factory(scoped));
-    expect(await db.selectFrom("routing_decisions").select(["id", "selected_reviewers", "details"]).executeTakeFirstOrThrow()).toEqual(before);
+    mode = retryMode;
+    const callsBeforeRetry = request.mock.calls.length;
+    const retry = factory(scoped);
+    const enqueuePolicy = vi.spyOn(retry, "enqueueReviewPolicy");
+    await processRoutingJob(scoped, retry);
+    const after = await db.selectFrom("routing_decisions").selectAll().executeTakeFirstOrThrow();
+    if (retryMode === "shadow") {
+      expect(after).toEqual(before);
+      expect(request.mock.calls.slice(callsBeforeRetry).every(([route]) => route.startsWith("GET "))).toBe(true);
+      expect(enqueuePolicy).not.toHaveBeenCalled();
+    } else {
+      expect(after).toMatchObject({ id: before.id, selected_reviewers: before.selected_reviewers, details: before.details });
+    }
     expect(await db.selectFrom("decision_outbox").selectAll().executeTakeFirstOrThrow()).toEqual(event);
-    expect(await db.selectFrom("routing_decisions").select("action_status").executeTakeFirstOrThrow()).toEqual({ action_status: "succeeded" });
+    expect(await db.selectFrom("routing_decisions").select("action_status").executeTakeFirstOrThrow()).toEqual({ action_status: retryMode === "shadow" ? retryStatus : "succeeded" });
     expect(request.mock.calls.filter(([route]) => route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers")).toHaveLength(1);
     expect(request.mock.calls.filter(([route]) => route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews")).toHaveLength(0);
   });
