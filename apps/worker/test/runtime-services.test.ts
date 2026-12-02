@@ -312,6 +312,12 @@ describe("worker routing GitHub reads", () => {
         return {
           data: [
             {
+              user: null,
+              state: "APPROVED",
+              commit_id: "previous-head-123",
+              submitted_at: "2026-08-26T09:00:00Z",
+            },
+            {
               user: { login: "user-d82a5f", type: "User" },
               state: "APPROVED",
               commit_id: "previous-head-123",

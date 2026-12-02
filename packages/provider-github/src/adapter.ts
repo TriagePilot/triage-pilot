@@ -418,7 +418,10 @@ export class GitHubAdapter {
       if (!Array.isArray(response.data)) {
         throw new GitHubReviewerReplacementProtocolError("GitHub pull request reviews response is malformed");
       }
-      for (const record of response.data) reviews.push(readPullRequestReview(record, true));
+      for (const record of response.data) {
+        const review = readPullRequestReview(record, true);
+        if (review !== undefined) reviews.push(review);
+      }
       if (response.data.length < PAGE_SIZE) return reviews;
     }
   }
@@ -680,9 +683,11 @@ function humanReviewPolicyCheckPayload(input: {
   return { ...check, status: "completed" as const, conclusion: input.state };
 }
 
-function readPullRequestReview(value: unknown, strict: true): PullRequestReview;
+function readPullRequestReview(value: unknown, strict: true): PullRequestReview | undefined;
 function readPullRequestReview(value: unknown, strict: false): PullRequestReview | undefined;
 function readPullRequestReview(value: unknown, strict: boolean): PullRequestReview | undefined {
+  // GitHub preserves historical reviews after their author account is deleted.
+  if (isRecord(value) && value.user === null) return undefined;
   if (
     !isRecord(value)
     || !isRecord(value.user)

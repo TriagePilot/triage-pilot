@@ -4,6 +4,10 @@ Notable features and fixes are recorded here by release. Dates reflect the tagge
 
 ## Unreleased
 
+### Fixed
+
+- Ignore historical GitHub reviews with deleted authors when reading approvals, so valid null authors do not block routing or reviewer replacement.
+
 ## 1.2.1 - 2026-12-01
 
 ### Fixed
