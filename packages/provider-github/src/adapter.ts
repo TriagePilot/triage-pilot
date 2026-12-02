@@ -196,6 +196,7 @@ export class GitHubAdapter {
 
   async listRequestedReviewers(input: {
     pullRequest: PullRequestRef;
+    humanOnly?: boolean;
     signal?: AbortSignal;
     assertAuthorized?: () => Promise<void>;
   }): Promise<string[]> {
@@ -209,6 +210,12 @@ export class GitHubAdapter {
     for (const user of users) {
       if (!isRecord(user) || typeof user.login !== "string" || user.login.trim().length === 0) {
         throw new GitHubReviewerReplacementProtocolError("GitHub requested reviewer user is malformed");
+      }
+      if (input.humanOnly) {
+        if (user.type !== "User" && user.type !== "Bot") {
+          throw new GitHubReviewerReplacementProtocolError("GitHub requested reviewer user type is malformed");
+        }
+        if (user.type !== "User") continue;
       }
       reviewers.add(normalizeGitHubActor(user.login));
     }
@@ -379,7 +386,8 @@ export class GitHubAdapter {
     });
   }
 
-  async listPullRequestReviews(input: { pullRequest: PullRequestRef }): Promise<PullRequestReview[]> {
+  async listPullRequestReviews(input: { pullRequest: PullRequestRef; strict?: boolean }): Promise<PullRequestReview[]> {
+    if (input.strict) return this.listReviewerReplacementReviews(input);
     const reviews: PullRequestReview[] = [];
 
     for (let page = 1; ; page += 1) {
@@ -410,7 +418,10 @@ export class GitHubAdapter {
       if (!Array.isArray(response.data)) {
         throw new GitHubReviewerReplacementProtocolError("GitHub pull request reviews response is malformed");
       }
-      for (const record of response.data) reviews.push(readPullRequestReview(record, true));
+      for (const record of response.data) {
+        const review = readPullRequestReview(record, true);
+        if (review !== undefined) reviews.push(review);
+      }
       if (response.data.length < PAGE_SIZE) return reviews;
     }
   }
@@ -672,9 +683,11 @@ function humanReviewPolicyCheckPayload(input: {
   return { ...check, status: "completed" as const, conclusion: input.state };
 }
 
-function readPullRequestReview(value: unknown, strict: true): PullRequestReview;
+function readPullRequestReview(value: unknown, strict: true): PullRequestReview | undefined;
 function readPullRequestReview(value: unknown, strict: false): PullRequestReview | undefined;
 function readPullRequestReview(value: unknown, strict: boolean): PullRequestReview | undefined {
+  // GitHub preserves historical reviews after their author account is deleted.
+  if (isRecord(value) && value.user === null) return undefined;
   if (
     !isRecord(value)
     || !isRecord(value.user)
@@ -686,15 +699,16 @@ function readPullRequestReview(value: unknown, strict: boolean): PullRequestRevi
     if (strict) throw new GitHubReviewerReplacementProtocolError("GitHub pull request review is malformed");
     return undefined;
   }
+  const unsubmittedPending = value.state === "PENDING" && !("submitted_at" in value);
   if (
     strict
     && (
       typeof value.user.type !== "string"
       || (value.user.type !== "User" && value.user.type !== "Bot")
       || !("commit_id" in value)
-      || !("submitted_at" in value)
+      || (!unsubmittedPending && !("submitted_at" in value))
       || (typeof value.commit_id !== "string" && value.commit_id !== null)
-      || (typeof value.submitted_at !== "string" && value.submitted_at !== null)
+      || (!unsubmittedPending && typeof value.submitted_at !== "string" && value.submitted_at !== null)
       || (typeof value.commit_id === "string" && value.commit_id.trim().length === 0)
       || (typeof value.submitted_at === "string" && value.submitted_at.trim().length === 0)
     )

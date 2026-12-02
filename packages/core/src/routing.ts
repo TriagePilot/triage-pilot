@@ -8,6 +8,7 @@ export interface RoutingInput {
   preferredReviewers?: string[];
   eligibleReviewers: string[];
   existingApprovedReviewers?: string[];
+  existingRequestedReviewers?: string[];
   load: Record<string, number>;
   highRiskReviewers: 1 | 2;
   selectionKey: string;
@@ -47,17 +48,22 @@ export function decideRouting(input: RoutingInput): RoutingDecision {
   }
 
   const requestedReviewerCount = input.risk.tier === "high" ? input.highRiskReviewers : 1;
+  const remainingSlots = Math.max(requestedReviewerCount - existingApprovedReviewers.length, 0);
+  const retainedReviewers = uniqueReviewers(input.existingRequestedReviewers ?? [])
+    .filter((reviewer) => candidates.includes(reviewer))
+    .sort()
+    .slice(0, remainingSlots);
   const reviewersToRequest = selectTieredReviewers({
-    candidates,
+    candidates: candidates.filter((reviewer) => !retainedReviewers.includes(reviewer)),
     preferredReviewers: input.preferredReviewers ?? [],
     load: input.load,
     selectionKey: input.selectionKey,
-    count: requestedReviewerCount,
+    count: remainingSlots - retainedReviewers.length,
   });
-  const selectedReviewers = reviewersToRequest;
-  const reviewerShortfall = requestedReviewerCount - selectedReviewers.length;
+  const selectedReviewers = [...retainedReviewers, ...reviewersToRequest];
+  const reviewerShortfall = remainingSlots - selectedReviewers.length;
 
-  if (selectedReviewers.length === 0) {
+  if (remainingSlots > 0 && selectedReviewers.length === 0) {
     return {
       action: "no_eligible_reviewer",
       candidates,

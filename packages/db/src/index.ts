@@ -19,6 +19,7 @@ export {
 export { createDatabase } from "./database.js";
 export {
   findSucceededRoutingDecision,
+  findUnfinishedRoutingDecision,
   findReviewerReplacementCandidates,
   markActionFailed,
   markActionSucceeded,

@@ -44,3 +44,11 @@ Branch exclusions (`exclude_target_branches` exact names and `exclude_source_bra
 After upgrading, existing enforce-mode exclusions automatically approve matching PRs. Previously skipped PRs require routing recovery or a later routing event; upgrades do not bulk replay them.
 
 Historical failed policy checks remain terminal after an upgrade. Use the administrator dashboard's **Re-run routing** action to evaluate the current PR context and create a fresh decision and check, including on the same head. The earlier failed record is preserved. Missing or malformed stored approval-quota evidence also fails evaluation and requires routing recovery; the selected-reviewer count is never used as a substitute.
+
+## Rerouting and outstanding requests
+
+Manual reruns keep the original risk-based approval requirement. Active individual human approvals count even when the approver is outside configured ownership or currently absent. Dismissed approvals, later changes requested, and bot reviews follow the same active-human-review rules as policy evaluation.
+
+For uncovered slots, routing reuses outstanding individual human requests for configured, available, non-author reviewers before choosing new reviewers. Retained requests stay in the selected cohort even when workloads change, so later absence replacement can find them. An approver cannot also cover a pending slot. Only newly selected reviewers are sent to GitHub; existing requests, including surplus or unsuitable requests, are left untouched.
+
+When approvals already meet the requirement, a rerun requests nobody and initializes the human-review-policy check from actual review state. It does not submit a bot policy approval. Shadow mode continues to record decisions without provider writes. This change does not replay historical decisions or clean up previously accumulated requests.

@@ -112,7 +112,7 @@ describe("decideRouting", () => {
     });
   });
 
-  it("does not let the author or current-head approvers consume reviewer quota", () => {
+  it("counts approvals toward the quota while excluding the author", () => {
     expect(
       decideRouting({
         risk: { score: 95, tier: "high" },
@@ -126,9 +126,40 @@ describe("decideRouting", () => {
     ).toMatchObject({
       action: "request_human_review",
       requestedReviewerCount: 2,
-      selectedReviewers: ["@user-7c1f9b", "@user-a91f5c"],
-      reviewersToRequest: ["@user-7c1f9b", "@user-a91f5c"],
+      selectedReviewers: ["@user-7c1f9b"],
+      reviewersToRequest: ["@user-7c1f9b"],
       reviewerShortfall: 0,
     });
+  });
+});
+
+const coverageInput = {
+  risk: { score: 95, tier: "high" as const }, author: "@author",
+  eligibleReviewers: ["@alice", "@bob", "@carol"], preferredReviewers: ["@carol"],
+  load: { "@alice": 99, "@bob": 20, "@carol": 0 },
+  highRiskReviewers: 2 as const, selectionKey: "acme/api#7",
+};
+it.each([
+  { name: "sufficient external approvals", approved: ["@external", "@absent"], pending: [], selected: [], requests: [], shortfall: 0 },
+  { name: "approval plus pending", approved: ["@external"], pending: ["@alice"], selected: ["@alice"], requests: [], shortfall: 0 },
+  { name: "stable pending cohort despite workload", approved: [], pending: ["@bob", "@alice"], selected: ["@alice", "@bob"], requests: [], shortfall: 0 },
+  { name: "surplus requests", approved: [], pending: ["@carol", "@bob", "@alice"], selected: ["@alice", "@bob"], requests: [], shortfall: 0 },
+  { name: "partially covered slots", approved: [], pending: ["@alice"], selected: ["@alice", "@carol"], requests: ["@carol"], shortfall: 0 },
+  { name: "duplicate and overlapping actors", approved: ["Alice", "@ALICE", "@author"], pending: ["@alice", "BOB", "@Bob", "@author"], selected: ["@bob"], requests: [], shortfall: 0 },
+  { name: "unconfigured pending actors", approved: ["@external"], pending: ["@unknown", "@author"], selected: ["@carol"], requests: ["@carol"], shortfall: 0 },
+])("accounts for $name", ({ approved, pending, selected, requests, shortfall }) => {
+  expect(decideRouting({ ...coverageInput, existingApprovedReviewers: approved, existingRequestedReviewers: pending })).toMatchObject({
+    action: "request_human_review", requestedReviewerCount: 2,
+    selectedReviewers: selected, reviewersToRequest: requests, reviewerShortfall: shortfall,
+  });
+});
+it("keeps the medium-risk human policy route when an approval covers the quota", () => {
+  expect(decideRouting({ ...coverageInput, risk: { score: 45, tier: "medium" }, eligibleReviewers: [], existingApprovedReviewers: ["@external"] })).toMatchObject({
+    action: "request_human_review", selectedReviewers: [], reviewersToRequest: [], requestedReviewerCount: 1, reviewerShortfall: 0,
+  });
+});
+it("preserves the approval quota and measures only uncovered shortfall", () => {
+  expect(decideRouting({ ...coverageInput, eligibleReviewers: [], existingApprovedReviewers: ["@external"], existingRequestedReviewers: ["@absent"] })).toMatchObject({
+    action: "no_eligible_reviewer", requestedReviewerCount: 2, reviewerShortfall: 1,
   });
 });

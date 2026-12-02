@@ -147,6 +147,7 @@ describe("worker routing GitHub reads", () => {
     services.resolveConfiguration = async () => ({ ok: true, config: parsed.config, diagnostics: [], provenance: { organizationVersion: null, repositoryPath: ".triagepilot.yml", repositoryRevision: "base", inheritanceMode: "inherit", effectiveHash: "hash", sources: {} } });
     services.availability.findActive = async () => [];
     services.decisions.findCompleted = async () => null;
+    services.decisions.findUnfinished = async () => null;
     services.decisions.persistWithEvent = async () => ({ decisionId: "decision-1", actionStatus: "pending", actionError: null, actionAppliedAt: null });
     services.decisions.markActionFailed = vi.fn();
     services.provider.fetchChangeRequestMetadata = async () => ({ author: "@author", sourceBranch: "feature", targetBranch: "main", currentHeadRevision: "unmerged-head-456" });
@@ -310,6 +311,12 @@ describe("worker routing GitHub reads", () => {
       if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews") {
         return {
           data: [
+            {
+              user: null,
+              state: "APPROVED",
+              commit_id: "previous-head-123",
+              submitted_at: "2026-08-26T09:00:00Z",
+            },
             {
               user: { login: "user-d82a5f", type: "User" },
               state: "APPROVED",
@@ -859,6 +866,7 @@ function actionRequester(currentHeadSha: string) {
         },
       };
     }
+    if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") return { data: { users: [], teams: [] } };
     if (route === "GET /repos/{owner}/{repo}/commits/{ref}/check-runs") {
       return { data: { check_runs: [] } };
     }
@@ -1126,6 +1134,7 @@ function transientlyFailingActionRequester() {
       return { data: { state: "open", draft: false, base: { sha: "trusted-base-123", ref: "main" }, head: { sha: "unmerged-head-456", ref: "feature" } } };
     }
     if (route === "GET /repos/{owner}/{repo}/commits/{ref}/check-runs") return { data: { check_runs: [] } };
+    if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews") return { data: [] };
     if (route === "GET /repos/{owner}/{repo}/issues/{issue_number}/comments") return { data: [] };
     if (route === "GET /repos/{owner}/{repo}/issues/{issue_number}/labels") return { data: [] };
     if (route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") {
@@ -1640,4 +1649,79 @@ describe("branch exclusion GitHub actions", () => {
     const failedChecks = request.mock.calls.filter(([route, params]) => route.startsWith("PATCH ") && params.conclusion === "failure");
     expect(failedChecks).toHaveLength(status === 403 ? 1 : 0);
   });
+});
+
+describe("approval-aware operator reruns", () => {
+  it.each([
+    { tier: "medium", approvals: 0, required: 1 },
+    { tier: "medium", approvals: 1, required: 1 },
+    { tier: "high", approvals: 0, required: 2 },
+    { tier: "high", approvals: 1, required: 2 },
+    { tier: "high", approvals: 2, required: 2 },
+  ])("retains live coverage across distinct $tier reruns with $approvals approvals", async ({ tier, approvals, required }) => {
+    const pending = new Set<string>();
+    const base = actionRequester("unmerged-head-456");
+    const request = vi.fn(async (route: string, parameters: Record<string, unknown>) => {
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") return { data: { users: [...pending].map(login => ({ login, type: "User" })), teams: [] } };
+      if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews") return { data: Array.from({ length: approvals }, (_, index) => ({
+        user: { login: `outside-owner-${index}`, type: "User" }, state: "APPROVED", commit_id: "old-head", submitted_at: "2026-08-26T10:00:00Z",
+      })) };
+      if (route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") {
+        for (const actor of parameters.reviewers as string[]) pending.add(actor);
+      }
+      return base(route, parameters);
+    });
+    const parsed = parseTriagePilotConfig(`version: 1
+mode: enforce
+routing: { high_risk_reviewers: 2 }
+risk:
+  paths: [{ pattern: README.md, weight: ${tier === "high" ? 100 : 30}, tag: docs }]
+ownership:
+  fallback_reviewers: ["@alice", "@bob", "@carol"]
+`);
+    if (!parsed.ok) throw new Error("invalid fixture");
+    const decisions: Array<import("@triagepilot/application").DecisionInput> = [];
+    for (const run of [1, 2]) {
+      const rerun = { ...message, deliveryId: `operator-${run}`, routingKey: `operator-routing-${run}` };
+      const services = buildServices(rerun, request);
+      services.resolveConfiguration = async () => ({ ok: true, config: parsed.config, diagnostics: [], provenance: { organizationVersion: null, repositoryPath: ".triagepilot.yml", repositoryRevision: "trusted-base-123", inheritanceMode: "inherit", effectiveHash: "hash", sources: {} } });
+      services.availability.findActive = async () => [];
+      services.decisions.findCompleted = async () => null;
+    services.decisions.findUnfinished = async () => null;
+      services.decisions.persistWithEvent = async decision => {
+        decisions.push(decision);
+        return { decisionId: `decision-${run}`, actionStatus: decision.actionStatus, actionError: null, actionAppliedAt: null };
+      };
+      services.decisions.markActionSucceeded = vi.fn();
+      services.decisions.markActionFailed = vi.fn();
+      services.provider.fetchChangedFiles = async () => [{ path: "README.md", additions: 1, deletions: 0 }];
+      services.provider.fetchCommitMessages = async () => [];
+      services.reviewerLoad = async () => Object.fromEntries(["alice", "bob", "carol"].map(actor => [`@${actor}`, pending.has(actor) ? 999 : 0]));
+      services.enqueueReviewPolicy = vi.fn();
+      await processChangeRequest(rerun, services);
+      expect(services.enqueueReviewPolicy).toHaveBeenCalledOnce();
+    }
+    const posts = request.mock.calls.filter(([route]) => route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers");
+    expect(posts).toHaveLength(approvals >= required ? 0 : 1);
+    expect(pending.size).toBe(Math.max(required - approvals, 0));
+    expect(decisions.map(d => d.routingKey)).toEqual(["operator-routing-1", "operator-routing-2"]);
+    expect([...(decisions[1]?.selectedActors ?? [])].sort()).toEqual([...(decisions[0]?.selectedActors ?? [])].sort());
+    expect(decisions[1]?.details).toMatchObject({ routing: { reviewersToRequest: [], requestedReviewerCount: required, reviewerShortfall: 0 } });
+    expect(request.mock.calls.filter(([route]) => route === "POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews")).toHaveLength(0);
+    const checks = request.mock.calls.filter(([route, params]) => route === "POST /repos/{owner}/{repo}/check-runs" && params.name === "triagepilot/human-review-policy");
+    expect(checks).toHaveLength(2);
+    for (const [, params] of checks) expect(params).toMatchObject(approvals >= required ? { status: "completed", conclusion: "success" } : { status: "in_progress" });
+  });
+});
+
+it.each(["requests", "reviews"])("fails routing before writes when live %s are malformed", async source => {
+  const base = actionRequester("unmerged-head-456");
+  const request = vi.fn(async (route: string, params: Record<string, unknown>) => {
+    if (route === `GET /repos/{owner}/{repo}/pulls/{pull_number}/${source === "requests" ? "requested_reviewers" : "reviews"}`) return { data: {} };
+    return base(route, params);
+  });
+  const services = buildServices(message, request);
+  if (source === "requests") await expect(services.provider.fetchRequestedReviewers(message)).rejects.toThrow("malformed");
+  else await expect(services.provider.fetchCurrentRevisionApprovals(message)).rejects.toThrow("malformed");
+  expect(request.mock.calls.every(([route]) => route.startsWith("GET "))).toBe(true);
 });

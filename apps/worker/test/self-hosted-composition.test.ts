@@ -151,6 +151,7 @@ ownership:
           { id: 800, number: 8, state: "open", base: { repo: { id: 101, name: "api", owner: { login: "acme" } } }, requested_reviewers: [{ login: "busy", type: "User" }], requested_teams: [] },
           { id: 900, number: 9, state: "open", base: { repo: { id: 101, name: "api", owner: { login: "acme" } } }, requested_reviewers: [{ login: "idle", type: "User" }], requested_teams: [] },
         ] };
+        if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers") return { data: { users: [{ login: "idle", type: "User" }], teams: [] } };
         if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews") return { data: [] };
         return base(route);
       });

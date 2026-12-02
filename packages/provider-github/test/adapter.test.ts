@@ -81,7 +81,7 @@ describe("GitHubAdapter", () => {
         data: { users: [{ login: " USER-D82A5F " }], teams: [] },
       })
       .mockResolvedValueOnce({
-        data: [{
+        data: [{ user: null, state: "APPROVED", commit_id: "older-head", submitted_at: null }, {
           user: { login: "User-C91E46", type: "User" },
           state: "APPROVED",
           commit_id: "older-head",
@@ -952,4 +952,68 @@ it.each(["ignored", "high"] as const)("synchronizes %s and removes only stale ma
   expect(deleted.map(call => call[1].name)).toEqual(tier === "ignored" ? ["triagepilot:risk-low", "triagepilot:risk-high"] : ["triagepilot:risk-low", "triagepilot:ignored"]);
   expect(request).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", expect.objectContaining({ labels: [tier === "ignored" ? "triagepilot:ignored" : "triagepilot:risk-high"] }));
   if (tier === "ignored") expect(request).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/labels", expect.objectContaining({ name: "triagepilot:ignored", color: "ededed", description: "TriagePilot review bypassed by branch exclusion." }));
+});
+
+describe("routing reviewer state", () => {
+  it("includes only individual humans when requested and preserves the default reader", async () => {
+    const request = vi.fn(async () => ({ data: { users: [
+      { login: "Alice", type: "User" }, { login: "alice", type: "User" }, { login: "helper[bot]", type: "Bot" },
+    ], teams: [{ slug: "owners" }] } }));
+    const adapter = new GitHubAdapter({ request } as never);
+    const pullRequest = { owner: "acme", repo: "api", pullNumber: 7 };
+    await expect(adapter.listRequestedReviewers({ pullRequest, humanOnly: true })).resolves.toEqual(["@alice"]);
+    await expect(adapter.listRequestedReviewers({ pullRequest })).resolves.toEqual(["@alice", "@helper[bot]"]);
+  });
+  it("rejects unknown reviewer identity types for human coverage", async () => {
+    const adapter = new GitHubAdapter({ request: async () => ({ data: { users: [{ login: "alice" }] } }) } as never);
+    await expect(adapter.listRequestedReviewers({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, humanOnly: true })).rejects.toThrow("malformed");
+  });
+  it.each([
+    { name: "response", data: { bad: true }, error: "GitHub pull request reviews response is malformed" },
+    { name: "record", data: [{ user: { login: "alice" }, state: "APPROVED" }], error: "GitHub pull request review is malformed" },
+  ])("rejects malformed strict review state: $name", async ({ data, error }) => {
+    const adapter = new GitHubAdapter({ request: async () => ({ data }) } as never);
+    await expect(adapter.listPullRequestReviews({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, strict: true })).rejects.toThrow(error);
+  });
+});
+
+it("accepts unsubmitted pending reviews without submitted_at in strict routing reads", async () => {
+  const adapter = new GitHubAdapter({ request: async () => ({ data: [{
+    user: { login: "alice", type: "User" }, state: "PENDING", commit_id: "head-1",
+  }] }) } as never);
+  await expect(adapter.listPullRequestReviews({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, strict: true })).resolves.toEqual([
+    { userLogin: "alice", userType: "User", state: "PENDING", commitId: "head-1", submittedAt: null },
+  ]);
+});
+
+describe("reviews with deleted authors", () => {
+  it.each([false, true])("ignores nullable users while retaining identified reviews (strict: %s)", async strict => {
+    const request = vi.fn(async () => ({ data: [
+      { user: null, state: "APPROVED", commit_id: "old-head", submitted_at: "2026-08-26T09:00:00Z" },
+      { user: { login: "alice", type: "User" }, state: "APPROVED", commit_id: "head-1", submitted_at: "2026-08-26T10:00:00Z" },
+    ] }));
+    const adapter = new GitHubAdapter({ request } as never);
+    await expect(adapter.listPullRequestReviews({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, strict })).resolves.toEqual([
+      { userLogin: "alice", userType: "User", state: "APPROVED", commitId: "head-1", submittedAt: "2026-08-26T10:00:00Z" },
+    ]);
+  });
+
+  it("continues pagination when an entire page has null authors", async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce({ data: Array.from({ length: 100 }, () => ({ user: null, state: "APPROVED", commit_id: "old-head", submitted_at: null })) })
+      .mockResolvedValueOnce({ data: [{ user: { login: "alice", type: "User" }, state: "APPROVED", commit_id: "head-1", submitted_at: null }] });
+    const adapter = new GitHubAdapter({ request } as never);
+    await expect(adapter.listPullRequestReviews({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, strict: true })).resolves.toMatchObject([{ userLogin: "alice" }]);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenLastCalledWith("GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews", expect.objectContaining({ page: 2 }));
+  });
+
+  it.each([
+    { name: "missing user", data: [{ state: "APPROVED", commit_id: "head-1", submitted_at: null }] },
+    { name: "empty user", data: [{ user: {}, state: "APPROVED", commit_id: "head-1", submitted_at: null }] },
+    { name: "missing user type", data: [{ user: { login: "alice" }, state: "APPROVED", commit_id: "head-1", submitted_at: null }] },
+  ])("rejects malformed identified review state: $name", async ({ data }) => {
+    const adapter = new GitHubAdapter({ request: async () => ({ data }) } as never);
+    await expect(adapter.listPullRequestReviews({ pullRequest: { owner: "acme", repo: "api", pullNumber: 7 }, strict: true })).rejects.toThrow("GitHub pull request review is malformed");
+  });
 });
