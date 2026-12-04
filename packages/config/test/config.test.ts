@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import { parseConfigurationDocument, parseTriagePilotConfig } from "../src/index";
 
+const defaultSizeScoring = {
+  fileScoring: { interval: 5, pointsPerInterval: 5, cap: 20 },
+  lineScoring: { threshold: 200, points: 15 },
+};
+
 describe("parseTriagePilotConfig", () => {
   it("parses the PRD example with defaults", () => {
     const result = parseTriagePilotConfig(`
@@ -43,7 +48,9 @@ ownership:
     expect(result.config.routing.excludeTargetBranches).toEqual(["main", "master"]);
     expect(result.config.routing.excludeSourceBranchPatterns).toEqual(["automated-updates/**"]);
     expect(result.config.routing.includeDraftPullRequests).toBe(false);
-    expect(result.config.risk.size).toEqual({ highChangedFiles: 120, highChangedLines: 6000 });
+    expect(result.config.risk.size).toEqual({
+      highChangedFiles: 120, highChangedLines: 6000, ...defaultSizeScoring,
+    });
     expect(result.config.risk.thresholds).toEqual({ low: 25, high: 70 });
     expect(result.config.risk.paths[0]).toEqual({ pattern: "src/auth/**", weight: 30, tag: "auth" });
     expect(result.config.risk.suppressors[0]).toEqual({ ifAllMatch: ["docs/**", "*.md", "*.mdx"], ceiling: 25 });
@@ -61,8 +68,96 @@ ownership:
     expect(result.config.routing.excludeTargetBranches).toEqual([]);
     expect(result.config.routing.excludeSourceBranchPatterns).toEqual([]);
     expect(result.config.routing.includeDraftPullRequests).toBe(false);
-    expect(result.config.risk.size).toEqual({ highChangedFiles: 100, highChangedLines: 5000 });
+    expect(result.config.risk.size).toEqual({
+      highChangedFiles: 100, highChangedLines: 5000, ...defaultSizeScoring,
+    });
     expect(Object.keys(result.config).sort()).toEqual(["mode", "ownership", "risk", "routing", "version"]);
+  });
+
+  it("accepts the maximum safe interval and threshold and both ends of the points range", () => {
+    const source = `
+risk:
+  size:
+    file_scoring: { interval: 9007199254740991, points_per_interval: 100, cap: 0 }
+    line_scoring: { threshold: 9007199254740991, points: 100 }
+`;
+
+    expect(parseTriagePilotConfig(source)).toMatchObject({
+      ok: true,
+      config: { risk: { size: {
+        fileScoring: { interval: Number.MAX_SAFE_INTEGER, pointsPerInterval: 100, cap: 0 },
+        lineScoring: { threshold: Number.MAX_SAFE_INTEGER, points: 100 },
+      } } },
+    });
+  });
+
+  it.each([
+    ["file_scoring", "interval", "0"],
+    ["file_scoring", "interval", "9007199254740992"],
+    ["file_scoring", "interval", "9007199254740991.1"],
+    ["file_scoring", "points_per_interval", "2.5"],
+    ["file_scoring", "points_per_interval", "101"],
+    ["file_scoring", "cap", "-1"],
+    ["file_scoring", "cap", "1e-1000"],
+    ["file_scoring", "cap", "100.000000000000001"],
+    ["file_scoring", "cap", '"20"'],
+    ["line_scoring", "threshold", "-1"],
+    ["line_scoring", "threshold", "1.5"],
+    ["line_scoring", "threshold", "9007199254740992"],
+    ["line_scoring", "points", "101"],
+    ["line_scoring", "points", "null"],
+  ])("diagnoses invalid %s.%s (%s) at its leaf", (group, field, value) => {
+    const source = `risk:\n  size:\n    ${group}: { ${field}: ${value} }`;
+    const path = `$.risk.size.${group}.${field}`;
+
+    for (const result of [parseConfigurationDocument(source, { partial: true }), parseTriagePilotConfig(source)]) {
+      expect(result).toMatchObject({ ok: false, diagnostics: [{ path }] });
+    }
+  });
+
+  it("accepts exact integer values with a decimal point or exponent", () => {
+    expect(parseTriagePilotConfig(`
+risk:
+  size:
+    file_scoring: { interval: 1.25e2, cap: 0.000e-1000, points_per_interval: 5.0 }
+    line_scoring: { threshold: 9007199254740991.0, points: 1000e-1 }
+`)).toMatchObject({
+      ok: true,
+      config: { risk: { size: {
+        fileScoring: { interval: 125, cap: 0, pointsPerInterval: 5 },
+        lineScoring: { threshold: Number.MAX_SAFE_INTEGER, points: 100 },
+      } } },
+    });
+  });
+
+  it("checks aliased number tokens at the scoring setting that uses them", () => {
+    const source = `
+risk:
+  size:
+    high_changed_lines: &threshold 9007199254740991.1
+    line_scoring: { threshold: *threshold }
+`;
+
+    expect(parseConfigurationDocument(source, { partial: true }))
+      .toMatchObject({ ok: false, diagnostics: [{ path: "$.risk.size.line_scoring.threshold" }] });
+  });
+
+  it("checks rounded numbers in YAML 1.1 merged scoring settings", () => {
+    const source = `%YAML 1.1
+---
+risk:
+  size:
+    line_scoring:
+      <<: { points: 1:00.0000000000000001 }
+`;
+
+    expect(parseTriagePilotConfig(source))
+      .toMatchObject({ ok: false, diagnostics: [{ path: "$.risk.size.line_scoring.points" }] });
+  });
+
+  it("preserves numeric parsing for existing fields", () => {
+    expect(parseTriagePilotConfig("risk: { size: { high_changed_files: 9007199254740991.1 } }"))
+      .toMatchObject({ ok: true, config: { risk: { size: { highChangedFiles: Number.MAX_SAFE_INTEGER } } } });
   });
 
   it.each([0, 3])("rejects high_risk_reviewers=%s outside the supported one-or-two range", (count) => {

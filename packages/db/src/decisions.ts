@@ -104,10 +104,11 @@ export async function persistDecisionWithEvent(
   input: {
     decision: DecisionInput;
     event(persisted: PersistedDecisionEventContext): DecisionEventV1;
+    compatibleConfigHash?: string;
   },
 ): Promise<PersistedDecision> {
   return await db.transaction().execute(async (trx) => {
-    const persisted = await persistDecisionRecord(trx, workspaceId, input.decision);
+    const persisted = await persistDecisionRecord(trx, workspaceId, input.decision, input.compatibleConfigHash);
     const effective = await trx
       .selectFrom("routing_decisions")
       .innerJoin("repositories", (join) => join
@@ -133,7 +134,12 @@ export async function persistDecisionWithEvent(
       .forUpdate("routing_decisions")
       .executeTakeFirstOrThrow();
     const resolvedEvent = await resolveDecisionEvent(trx, effective);
-    const event = input.event({ ...persisted, occurredAt: resolvedEvent.occurredAt });
+    const calculatedEvent = input.event({ ...persisted, occurredAt: resolvedEvent.occurredAt });
+    // Keep an existing event's hash when the current configuration proves its legacy equivalent.
+    const event = effective.effective_config_hash === input.compatibleConfigHash
+      && calculatedEvent.effectiveConfigurationHash === input.decision.effectiveConfigHash
+      ? { ...calculatedEvent, effectiveConfigurationHash: effective.effective_config_hash }
+      : calculatedEvent;
     assertDecisionEventMatches(effective, event, resolvedEvent.occurredAt);
     if (resolvedEvent.existingEvent !== null && !isDeepStrictEqual(event, resolvedEvent.existingEvent)) {
       throw new DecisionValidationError("persisted routing event does not match callback event");
@@ -192,12 +198,14 @@ async function persistDecisionRecord(
   db: DatabaseExecutor,
   workspaceId: WorkspaceId,
   input: DecisionInput,
+  compatibleConfigHash?: string,
 ): Promise<PersistedDecision> {
   validateChangeRequestId(input.changeRequestId);
   const selectedReviewers = [...new Set(input.selectedReviewers ?? [])].slice(0, 2);
   const selectedReviewersJson = JSON.stringify(selectedReviewers);
   const configDiagnosticsJson = JSON.stringify(input.configDiagnostics ?? []);
   const routingKey = input.routingKey ?? legacyRoutingKey(input.deliveryId);
+  const effectiveConfigHash = input.effectiveConfigHash ?? legacyConfigHash(input.details);
   const decision = await db
     .insertInto("routing_decisions")
     .values({
@@ -225,7 +233,7 @@ async function persistDecisionRecord(
       organization_config_version: input.organizationConfigVersion ?? null,
       repository_config_path: input.repositoryConfigPath ?? null,
       repository_config_revision: input.repositoryConfigRevision ?? null,
-      effective_config_hash: input.effectiveConfigHash ?? legacyConfigHash(input.details),
+      effective_config_hash: effectiveConfigHash,
       inheritance_mode: input.inheritanceMode ?? "legacy",
       config_diagnostics: configDiagnosticsJson,
       config_sources: input.configSources ?? {},
@@ -251,7 +259,14 @@ async function persistDecisionRecord(
         organization_config_version: preserveAfterSuccess<string | null>("organization_config_version", input.organizationConfigVersion ?? null),
         repository_config_path: preserveAfterSuccess<string | null>("repository_config_path", input.repositoryConfigPath ?? null),
         repository_config_revision: preserveAfterSuccess<string | null>("repository_config_revision", input.repositoryConfigRevision ?? null),
-        effective_config_hash: preserveAfterSuccess<string>("effective_config_hash", input.effectiveConfigHash ?? legacyConfigHash(input.details)),
+        effective_config_hash: eb.case()
+          .when(eb.or([
+            eb("routing_decisions.action_status", "=", "succeeded"),
+            eb("routing_decisions.effective_config_hash", "=", compatibleConfigHash ?? effectiveConfigHash),
+          ]))
+          .then(eb.ref("routing_decisions.effective_config_hash"))
+          .else(effectiveConfigHash)
+          .end(),
         inheritance_mode: preserveAfterSuccess<"legacy" | "defaults" | "organization" | "replace" | "inherit">("inheritance_mode", input.inheritanceMode ?? "legacy"),
         config_diagnostics: preserveAfterSuccess<unknown>("config_diagnostics", configDiagnosticsJson),
         config_sources: preserveAfterSuccess<unknown>("config_sources", input.configSources ?? {}),

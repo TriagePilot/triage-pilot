@@ -534,6 +534,7 @@ export function createWorkerRoutingServiceFactory(input: WorkerServiceFactoryInp
               configSources: decision.configSources,
             },
             event,
+            ...(decision.legacySizeScoringHash === undefined ? {} : { compatibleConfigHash: decision.legacySizeScoringHash }),
           });
           persistedDecisionId = persisted.decisionId;
           return persisted;

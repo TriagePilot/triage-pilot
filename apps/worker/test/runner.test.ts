@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_RISK_SIZE_SCORING } from "@triagepilot/contracts";
 import type { JobRecord, JobTransitionResult } from "@triagepilot/db";
 
 import { PermanentJobError, StaleJobLeaseError, TransientJobError } from "../src/errors";
@@ -37,7 +38,7 @@ function effectiveConfiguration(mode: "shadow" | "enforce") {
         includeDraftPullRequests: false,
       },
       risk: {
-        size: { highChangedFiles: 100, highChangedLines: 5000 },
+        size: { highChangedFiles: 100, highChangedLines: 5000, ...DEFAULT_RISK_SIZE_SCORING },
         thresholds: { low: 25, high: 70 },
         paths: [],
         suppressors: [],

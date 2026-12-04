@@ -73,8 +73,6 @@ Reviewer values must be individual GitHub user handles such as `@sasha`; organiz
 
 Reviewer availability is set centrally by the administrator, not in this repository file. It may change future selected cohorts and outstanding cohorts without an effective approval, but it cannot expand this configuration's eligibility or revoke an effective GitHub approval.
 
-Reaching either `risk.size.high_changed_files` or `risk.size.high_changed_lines` marks a pull request high risk after test files are excluded. The defaults are 100 changed files and 5,000 changed lines.
-
 Routing is intentionally bounded by risk tier:
 
 - low risk receives a policy approval and requests no human reviewer;
@@ -104,6 +102,38 @@ The only accepted mode values are `shadow` and `enforce`. In the OSS self-hosted
 In enforce mode, `triagepilot/human-review-policy` requires the number of individual human approvals determined by the risk tier: one for medium risk and the configured one or two for high risk. TriagePilot may request selected reviewers, but they are not an approval cohort. Any active individual approval on the pull request counts, including approval that predates TriagePilot; a later request for changes or dismissal from that reviewer removes it. New commits preserve active approvals and do not trigger automatic reviewer re-requests; developers request a fresh review manually in GitHub when needed. The check succeeds for a no-human route and when the required count is met. It remains in progress while more approvals are needed, and fails when a human-review route has no eligible individual reviewer or TriagePilot reaches a permanent evaluation failure. Team reviewer targets are invalid and result in no GitHub writes.
 
 Use the [required human-review policy guide](required-human-review-policy.md) to configure this check in a GitHub ruleset. Subscribe the GitHub App to `Pull request review` events as described in the [setup guide](setup.md); those events trigger the policy re-evaluation.
+
+## Size-based risk scoring
+
+TriagePilot counts changed files and sums additions plus deletions, excluding test files from both counts. File scoring divides the file count by the interval and rounds up to a whole number. It multiplies that number by the points per interval and applies the file cap. Line scoring awards its points once when the changed-line count reaches the threshold.
+
+| Setting | Default | Accepted values |
+| --- | ---: | --- |
+| `risk.size.file_scoring.interval` | 5 | Positive safe integer |
+| `risk.size.file_scoring.points_per_interval` | 5 | Integer from 0 to 100 |
+| `risk.size.file_scoring.cap` | 20 | Integer from 0 to 100 |
+| `risk.size.line_scoring.threshold` | 200 | Positive safe integer |
+| `risk.size.line_scoring.points` | 15 | Integer from 0 to 100 |
+
+```yaml
+risk:
+  size:
+    file_scoring:
+      interval: 10
+      points_per_interval: 4
+      cap: 12
+    line_scoring:
+      threshold: 400
+      points: 8
+```
+
+With this example, 11 non-test files earn 8 points and 400 non-test changed lines earn another 8 points before other rules apply. A zero file cap or zero points per interval disables file scoring. Zero line points disables line scoring. Disabled components are omitted from the score breakdown.
+
+With `inheritance: true`, each repository setting, including an explicit zero, overrides the corresponding organization value. Omitted settings inherit organization values where available, then use the built-in defaults. In replacement mode, omitted settings use the built-in defaults.
+
+The separate automatic thresholds `risk.size.high_changed_files` and `risk.size.high_changed_lines` default to 100 non-test files and 5,000 non-test changed lines. Reaching either forces high risk and bypasses suppressors, even when both point components are disabled. Below those thresholds, size points follow the usual total-score cap of 100, suppressors, and tier thresholds.
+
+New routing decisions include all five settings in their configuration hash. A retry of a decision recorded before these settings were introduced keeps its original hash when the current policy is equivalent.
 
 ## Author risk rules
 

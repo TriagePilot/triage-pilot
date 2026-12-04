@@ -4,6 +4,10 @@ Notable features and fixes are recorded here by release. Dates reflect the tagge
 
 ## Unreleased
 
+### Added
+
+- Made risk points for non-test changed files and lines configurable.
+
 ### Fixed
 
 - Safely complete unfinished enforce retries when current configuration is shadow, without GitHub writes or rewriting the original decision and event.

@@ -107,6 +107,78 @@ describe("resolveConfiguration", () => {
     });
   });
 
+  it.each([
+    {
+      control: "inheritance: true\n",
+      mode: "inherit",
+      interval: 10,
+      threshold: 400,
+      inheritedSource: "organization",
+    },
+    {
+      control: "",
+      mode: "replace",
+      interval: 5,
+      threshold: 200,
+      inheritedSource: "default",
+    },
+  ])("resolves and attributes scoring fields in $mode mode", async ({
+    control, mode, interval, threshold, inheritedSource,
+  }) => {
+    const organization = `
+risk:
+  size:
+    file_scoring: { interval: 10, points_per_interval: 4 }
+    line_scoring: { threshold: 400, points: 8 }
+`;
+    const repository = `${control}risk:
+  size:
+    file_scoring: { points_per_interval: 0 }
+    line_scoring: { points: 0 }
+`;
+    const result = await resolveFixture({ organization, repository });
+
+    expect(result).toMatchObject({
+      ok: true,
+      config: { risk: { size: {
+        fileScoring: { interval, pointsPerInterval: 0, cap: 20 },
+        lineScoring: { threshold, points: 0 },
+      } } },
+      provenance: { inheritanceMode: mode },
+    });
+    expect(Object.fromEntries(
+      Object.entries(result.provenance.sources).filter(([path]) =>
+        path.startsWith("$.risk.size.fileScoring.") || path.startsWith("$.risk.size.lineScoring.")),
+    )).toEqual({
+      "$.risk.size.fileScoring.interval": inheritedSource,
+      "$.risk.size.fileScoring.pointsPerInterval": "repository",
+      "$.risk.size.fileScoring.cap": "default",
+      "$.risk.size.lineScoring.threshold": inheritedSource,
+      "$.risk.size.lineScoring.points": "repository",
+    });
+  });
+
+  it("hashes effective size scoring values the same whether defaults are explicit or omitted", async () => {
+    const defaults = `
+risk:
+  size:
+    file_scoring: { interval: 5, points_per_interval: 5, cap: 20 }
+    line_scoring: { threshold: 200, points: 15 }
+`;
+    const omitted = await resolveFixture({ repository: "version: 1" });
+    const explicit = await resolveFixture({ repository: defaults });
+    const changed = await resolveFixture({ repository: defaults.replace("cap: 20", "cap: 0") });
+
+    expect(omitted.ok).toBe(true);
+    expect(explicit.ok).toBe(true);
+    expect(changed.ok).toBe(true);
+    expect(omitted.provenance.effectiveHash).toBe(explicit.provenance.effectiveHash);
+    expect(changed.provenance.effectiveHash).not.toBe(explicit.provenance.effectiveHash);
+    expect(omitted.provenance.legacySizeScoringHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(explicit.provenance.legacySizeScoringHash).toBe(omitted.provenance.legacySizeScoringHash);
+    expect(changed.provenance.legacySizeScoringHash).toBeUndefined();
+  });
+
   it("attributes inherited non-colliding array entries to the organization", async () => {
     const result = await resolveFixture({
       organization: `ownership:\n  fallback_reviewers: ["@parent"]`,

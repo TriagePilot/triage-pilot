@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
-import type {
-  ConfigurationSource,
-  RepositoryRef,
-  WorkspaceId,
+import {
+  DEFAULT_RISK_SIZE_SCORING,
+  type ConfigurationSource,
+  type RepositoryRef,
+  type WorkspaceId,
 } from "@triagepilot/contracts";
 import {
   mergeConfigurationWithSources,
@@ -25,6 +27,7 @@ export interface EffectiveConfigurationProvenance {
   repositoryRevision: string | null;
   inheritanceMode: "defaults" | "organization" | "replace" | "inherit";
   effectiveHash: string | null;
+  legacySizeScoringHash?: string;
   sources: Record<string, "default" | "organization" | "repository">;
 }
 
@@ -121,14 +124,20 @@ export async function resolveConfiguration(
     return { ok: false, diagnostics: finalResult.diagnostics, provenance: baseProvenance() };
   }
 
+  const config = finalResult.config;
+  const { fileScoring, lineScoring, ...legacySize } = config.risk.size;
+  const legacySizeScoringHash = isDeepStrictEqual({ fileScoring, lineScoring }, DEFAULT_RISK_SIZE_SCORING)
+    ? hashConfiguration({ ...config, risk: { ...config.risk, size: legacySize } })
+    : undefined;
   return {
     ok: true,
-    config: finalResult.config,
+    config,
     diagnostics: [],
     provenance: {
       ...baseProvenance(),
-      effectiveHash: createHash("sha256").update(stableStringify(finalResult.config)).digest("hex"),
-      sources: collectLeafSources(finalResult.config, merged.sources),
+      effectiveHash: hashConfiguration(config),
+      ...(legacySizeScoringHash === undefined ? {} : { legacySizeScoringHash }),
+      sources: collectLeafSources(config, merged.sources),
     },
   };
 }
@@ -166,6 +175,9 @@ const inputKeyByOutputKey: Record<string, string> = {
   includeDraftPullRequests: "include_draft_pull_requests",
   highChangedFiles: "high_changed_files",
   highChangedLines: "high_changed_lines",
+  fileScoring: "file_scoring",
+  pointsPerInterval: "points_per_interval",
+  lineScoring: "line_scoring",
   ifAllMatch: "if_all_match",
   aiAuthorship: "ai_authorship",
   fallbackReviewers: "fallback_reviewers",
@@ -194,6 +206,10 @@ function collectLeafSources(
   }
   sources[path] = typeof sourceTree === "string" ? sourceTree : "default";
   return sources;
+}
+
+function hashConfiguration(value: unknown): string {
+  return createHash("sha256").update(stableStringify(value)).digest("hex");
 }
 
 function stableStringify(value: unknown): string {

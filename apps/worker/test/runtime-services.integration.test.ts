@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { withPostgresTestDatabase } from "../../../packages/db/test/postgres";
-import { createJobClaimer, createWorkspaceReviewerAvailability, ensureLocalWorkspace, persistDecision, recordPolicyCheck, readOperationsOverview } from "@triagepilot/db";
+import { createJobClaimer, createWorkspaceReviewerAvailability, ensureLocalWorkspace, persistDecision, recordPolicyCheck, readOperationsOverview, type createDatabase } from "@triagepilot/db";
 import {
   createWorkerHumanReviewPolicyServiceFactory,
   createWorkerRoutingServiceFactory,
@@ -28,7 +28,140 @@ const message: RoutingJobMessage = {
   routingKey: "routing:ws_local:github:101:7:base-123:abc123",
 };
 
+async function sizeScoringRoutingFixture(
+  db: ReturnType<typeof createDatabase>,
+  content: string,
+  files: Array<{ filename: string; additions: number; deletions: number }>,
+) {
+  const workspaceId = await ensureLocalWorkspace(db);
+  const connection = await db.insertInto("provider_connections").values({
+    workspace_id: workspaceId, provider: "github", external_connection_id: "99", workspace_login: "acme",
+    account_type: "Organization", status: "active", permissions: {},
+  }).returning("id").executeTakeFirstOrThrow();
+  await db.insertInto("repositories").values({
+    workspace_id: workspaceId, provider: "github", provider_connection_id: connection.id, external_repository_id: "101",
+    owner: "acme", name: "api", default_branch: "main", config_state: "unknown",
+  }).execute();
+  const job = { ...message, workspaceId, providerConnectionId: connection.id };
+  await db.insertInto("jobs").values({
+    workspace_id: workspaceId, provider: "github", provider_connection_id: connection.id,
+    external_installation_id: "99", external_repository_id: "101", kind: "process_pull_request",
+    payload: job, idempotency_key: job.routingKey,
+  }).execute();
+  const request = vi.fn(async (route: string) => {
+    switch (route) {
+      case "GET /repos/{owner}/{repo}/pulls/{pull_number}":
+        return { data: {
+          state: "open", draft: false, base: { sha: "base-123", ref: "main" },
+          head: { sha: "abc123", ref: "feature" }, user: { login: "author" },
+        } };
+      case "GET /repos/{owner}/{repo}/pulls/{pull_number}/files":
+        return { data: files };
+      case "GET /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers":
+        return { data: { users: [], teams: [] } };
+      case "GET /repos/{owner}/{repo}/pulls/{pull_number}/commits":
+      case "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews":
+        return { data: [] };
+      default:
+        throw new Error(`Unexpected GitHub route: ${route}`);
+    }
+  });
+  return {
+    job,
+    createServices(repositoryConfig = content) {
+      return createWorkerRoutingServiceFactory({
+        db,
+        github: { appId: "123", privateKey: "test-key" },
+        createRequester: async () => ({ request }),
+        createConfigurationSource: () => ({
+          async loadOrganization() { return null; },
+          async loadRepository({ trustedRevision }) {
+            return { content: repositoryConfig, path: ".triagepilot.yml", revision: trustedRevision };
+          },
+        }),
+      })(job);
+    },
+  };
+}
+
 describe.runIf(Boolean(process.env.TEST_DATABASE_URL))("worker routing runtime services", () => {
+  it("stores configured file and line points in the routing decision", async () => {
+    await withPostgresTestDatabase(async db => {
+      const { job, createServices } = await sizeScoringRoutingFixture(db, `
+version: 1
+risk:
+  size:
+    file_scoring: { interval: 10, points_per_interval: 4, cap: 12 }
+    line_scoring: { threshold: 400, points: 8 }
+  thresholds: { low: 15, high: 70 }
+ownership:
+  fallback_reviewers: ["@reviewer"]
+`, Array.from({ length: 11 }, (_, index) => ({
+        filename: `src/file-${index}.ts`,
+        additions: index === 0 ? 250 : 0,
+        deletions: index === 0 ? 150 : 0,
+      })));
+
+      await processRoutingJob(job, createServices());
+
+      const decision = await db.selectFrom("routing_decisions").selectAll()
+        .where("routing_key", "=", job.routingKey).executeTakeFirstOrThrow();
+      expect(decision).toMatchObject({
+        risk_score: 16,
+        action: "request_human_review",
+        selected_reviewers: ["@reviewer"],
+        details: { risk: {
+          tier: "medium",
+          components: [
+            { reason: "changed_file_count", score: 8, detail: "11 changed files" },
+            { reason: "large_line_delta", score: 8, detail: "400 changed lines" },
+          ],
+        } },
+      });
+      await expect(db.selectFrom("decision_outbox").select("payload")
+        .where("decision_id", "=", decision.id).executeTakeFirstOrThrow()).resolves.toMatchObject({
+        payload: { riskScore: 16, effectiveConfigurationHash: decision.effective_config_hash },
+      });
+    });
+  });
+
+  it("retries an unfinished pre-upgrade decision while preserving its staged event", async () => {
+    await withPostgresTestDatabase(async db => {
+      const { job, createServices } = await sizeScoringRoutingFixture(db, "version: 1\nmode: enforce", [
+        { filename: "src/change.ts", additions: 1, deletions: 0 },
+      ]);
+      // Canonical hash at 887057a for this repository configuration.
+      const legacyHash = "5bab15f7905255c97aa6a8e9501f5167673a0a4274131b85450d0fd8d446c04a";
+      const previousWorker = createServices();
+      const resolve = previousWorker.resolveConfiguration;
+      previousWorker.resolveConfiguration = async input => {
+        const result = await resolve(input);
+        if (!result.ok) throw new Error("Expected valid repository configuration");
+        return { ...result, provenance: { ...result.provenance, effectiveHash: legacyHash } };
+      };
+      previousWorker.provider.applyActions = vi.fn().mockRejectedValue(new Error("provider retry required"));
+      await expect(processRoutingJob(job, previousWorker)).rejects.toThrow("provider retry required");
+      const previousEvent = await db.selectFrom("decision_outbox").selectAll().executeTakeFirstOrThrow();
+
+      const changedPolicy = createServices("mode: enforce\nrisk: { size: { file_scoring: { interval: 10 } } }");
+      changedPolicy.provider.applyActions = vi.fn();
+      await expect(processRoutingJob(job, changedPolicy)).rejects.toThrow("routing decision event does not match persisted decision");
+      expect(changedPolicy.provider.applyActions).not.toHaveBeenCalled();
+
+      const upgradedWorker = createServices();
+      const current = await upgradedWorker.resolveConfiguration(job);
+      expect(current.provenance.effectiveHash).not.toBe(legacyHash);
+      upgradedWorker.provider.applyActions = vi.fn().mockResolvedValue(undefined);
+      await expect(processRoutingJob(job, upgradedWorker)).resolves.toBeUndefined();
+      expect(upgradedWorker.provider.applyActions).toHaveBeenCalledOnce();
+      await expect(db.selectFrom("routing_decisions").select(["action_status", "effective_config_hash"])
+        .where("routing_key", "=", job.routingKey).executeTakeFirstOrThrow()).resolves.toEqual({
+        action_status: "succeeded", effective_config_hash: legacyHash,
+      });
+      await expect(db.selectFrom("decision_outbox").selectAll().execute()).resolves.toEqual([previousEvent]);
+    });
+  });
+
   it("copies the routing job installation into generated policy work", async () => withPostgresTestDatabase(async db => {
     const workspaceId = await ensureLocalWorkspace(db);
     const connection = await db.insertInto("provider_connections").values({ workspace_id: workspaceId, provider: "github", external_connection_id: "99", workspace_login: "acme", account_type: "Organization", status: "active", permissions: {} }).returning("id").executeTakeFirstOrThrow();
