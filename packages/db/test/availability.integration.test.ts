@@ -1579,10 +1579,12 @@ describe.runIf(Boolean(process.env.TEST_DATABASE_URL))("workspace reviewer avail
         expectedHeadRevision: "head-1", unavailableActorId: unavailableActor,
         replacementActorId: replacementActor,
       });
-      expect(await waitForBlockedDatabaseLock(db, transactionId)).toBe(true);
-      releaseLock();
-      await terminal;
-      await expect(prepare).rejects.toThrow(/already terminal/i);
+      const [prepareBlocked] = await Promise.all([
+        waitForBlockedDatabaseLock(db, transactionId).finally(releaseLock),
+        terminal,
+        expect(prepare).rejects.toThrow(/already terminal/i),
+      ]);
+      expect(prepareBlocked).toBe(true);
       await expect(db.selectFrom("reviewer_mutation_intents").select("id").execute()).resolves.toEqual([]);
     });
   });
@@ -1633,10 +1635,12 @@ describe.runIf(Boolean(process.env.TEST_DATABASE_URL))("workspace reviewer avail
       });
       const revisionTx = await revised;
       const staleInsert = db.insertInto("reviewer_mutation_intents").values(stale).execute();
-      expect(await waitForBlockedDatabaseLock(db, revisionTx)).toBe(true);
-      releaseRevision();
-      await revision;
-      await expect(staleInsert).rejects.toThrow(/revision/i);
+      const [insertBlocked] = await Promise.all([
+        waitForBlockedDatabaseLock(db, revisionTx).finally(releaseRevision),
+        revision,
+        expect(staleInsert).rejects.toThrow(/revision/i),
+      ]);
+      expect(insertBlocked).toBe(true);
       await expect(db.selectFrom("reviewer_mutation_intents").select("id")
         .where("id", "=", stale.id).execute()).resolves.toEqual([]);
     });

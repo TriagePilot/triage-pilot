@@ -1,5 +1,5 @@
 import type { RoutingApplicationPorts } from "@triagepilot/application";
-import type { RoutingJobPayload } from "@triagepilot/contracts";
+import { DEFAULT_RISK_SIZE_SCORING, type RoutingJobPayload } from "@triagepilot/contracts";
 import { describe, expect, it, vi } from "vitest";
 
 import { processRoutingJob } from "../src/processor";
@@ -46,7 +46,7 @@ describe("processRoutingJob", () => {
             includeDraftPullRequests: false,
           },
           risk: {
-            size: { highChangedFiles: 100, highChangedLines: 5000 },
+            size: { highChangedFiles: 100, highChangedLines: 5000, ...DEFAULT_RISK_SIZE_SCORING },
             thresholds: { low: 25, high: 70 },
             paths: [],
             suppressors: [],

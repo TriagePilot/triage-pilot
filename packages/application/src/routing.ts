@@ -48,6 +48,7 @@ export interface DecisionInput {
   repositoryConfigPath: string | null;
   repositoryConfigRevision: string | null;
   effectiveConfigHash: string | null;
+  legacySizeScoringHash?: string;
   inheritanceMode: EffectiveConfigurationProvenance["inheritanceMode"];
   configDiagnostics: unknown[];
   configSources: Record<string, unknown>;
@@ -471,6 +472,7 @@ function persistenceProvenance(
   | "repositoryConfigPath"
   | "repositoryConfigRevision"
   | "effectiveConfigHash"
+  | "legacySizeScoringHash"
   | "inheritanceMode"
   | "configDiagnostics"
   | "configSources"
@@ -480,6 +482,7 @@ function persistenceProvenance(
     repositoryConfigPath: provenance.repositoryPath,
     repositoryConfigRevision: provenance.repositoryRevision,
     effectiveConfigHash: provenance.effectiveHash,
+    ...(provenance.legacySizeScoringHash === undefined ? {} : { legacySizeScoringHash: provenance.legacySizeScoringHash }),
     inheritanceMode: provenance.inheritanceMode,
     configDiagnostics: diagnostics,
     configSources: provenance.sources,

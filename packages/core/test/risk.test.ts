@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { scorePullRequestRisk } from "../src/risk";
+import { scorePullRequestRisk, type RiskSizeConfig } from "../src/risk";
 import { parseTriagePilotConfig } from "../../config/src/index";
 
 const baseConfig = {
@@ -12,7 +12,146 @@ const baseConfig = {
   aiAuthorship: { enabled: true, modifier: 10 },
 };
 
+function scoreSize({
+  fileCount,
+  additions = 0,
+  deletions = 0,
+  size = {},
+  includeTestFile = false,
+}: {
+  fileCount: number;
+  additions?: number;
+  deletions?: number;
+  size?: Partial<RiskSizeConfig>;
+  includeTestFile?: boolean;
+}) {
+  const files = Array.from({ length: fileCount }, (_, index) => ({
+    path: `docs/file-${index}.md`,
+    additions: index === 0 ? additions : 0,
+    deletions: index === 0 ? deletions : 0,
+  }));
+  if (includeTestFile) {
+    files.push({ path: "docs/example.test.ts", additions: 5_000, deletions: 1 });
+  }
+  return scorePullRequestRisk({
+    files,
+    author: "priyaa",
+    branchName: "feature/documentation",
+    commitMessages: [],
+    config: { ...baseConfig, size: { ...baseConfig.size, ...size } },
+  });
+}
+
 describe("scorePullRequestRisk", () => {
+  it.each([[0, 0], [1, 5], [5, 5], [6, 10], [20, 20], [21, 20]])(
+    "scores %i non-test files at %i points by default",
+    (fileCount, points) => {
+      const result = scoreSize({ fileCount });
+      expect(result.score).toBe(points);
+      expect(result.components.find((component) => component.reason === "changed_file_count")?.score)
+        .toBe(fileCount === 0 ? undefined : points);
+    },
+  );
+
+  it.each([
+    { lines: 199, points: undefined },
+    { lines: 200, points: 15 },
+  ])("awards default line points at the 200-line boundary ($lines changed lines)", ({ lines, points }) => {
+    const result = scoreSize({ fileCount: 1, additions: lines });
+    expect(result.components.find((component) => component.reason === "large_line_delta")?.score).toBe(points);
+  });
+
+  it.each([
+    { count: 10, additions: 250, deletions: 149, filePoints: 4, linePoints: undefined },
+    { count: 11, additions: 250, deletions: 150, filePoints: 8, linePoints: 8 },
+    { count: 21, additions: 450, deletions: 350, filePoints: 10, linePoints: 8 },
+  ])("scores custom intervals and thresholds for $count non-test files", ({
+    count, additions, deletions, filePoints, linePoints,
+  }) => {
+    const result = scoreSize({
+      fileCount: count,
+      additions,
+      deletions,
+      size: {
+        fileScoring: { interval: 10, pointsPerInterval: 4, cap: 10 },
+        lineScoring: { threshold: 400, points: 8 },
+      },
+      includeTestFile: true,
+    });
+
+    expect(result).toMatchObject({ score: filePoints + (linePoints ?? 0), tier: "low" });
+    expect(result.components.find((component) => component.reason === "changed_file_count")?.score).toBe(filePoints);
+    expect(result.components.find((component) => component.reason === "large_line_delta")?.score).toBe(linePoints);
+    expect(result.components.some((component) => component.reason === "large_change_size")).toBe(false);
+  });
+
+  it.each([
+    { name: "zero file cap", size: { fileScoring: { interval: 5, pointsPerInterval: 5, cap: 0 } }, reasons: ["large_line_delta"], score: 15 },
+    { name: "zero file points", size: { fileScoring: { interval: 5, pointsPerInterval: 0, cap: 20 } }, reasons: ["large_line_delta"], score: 15 },
+    { name: "zero line points", size: { lineScoring: { threshold: 200, points: 0 } }, reasons: ["changed_file_count"], score: 5 },
+  ])("omits the disabled component with $name", ({ size, reasons, score }) => {
+    const result = scoreSize({ fileCount: 1, additions: 200, size });
+    expect(result.score).toBe(score);
+    expect(result.components.map((component) => component.reason)).toEqual([...reasons, "docs_or_test_suppressor"]);
+  });
+
+  it("uses scorer defaults for omitted size point settings", () => {
+    const result = scoreSize({
+      fileCount: 6,
+      additions: 400,
+      size: {
+        fileScoring: { pointsPerInterval: 3 },
+        lineScoring: { threshold: 400 },
+      },
+    });
+
+    expect(result.components).toEqual([
+      expect.objectContaining({ reason: "changed_file_count", score: 6 }),
+      expect.objectContaining({ reason: "large_line_delta", score: 15 }),
+      expect.objectContaining({ reason: "docs_or_test_suppressor" }),
+    ]);
+  });
+
+  it("applies a matching suppressor to configured size points below the automatic thresholds", () => {
+    const result = scoreSize({
+      fileCount: 6,
+      additions: 400,
+      size: {
+        fileScoring: { interval: 5, pointsPerInterval: 10, cap: 20 },
+        lineScoring: { threshold: 400, points: 60 },
+      },
+    });
+
+    expect(result).toMatchObject({ score: 25, tier: "low" });
+    expect(result.components).toEqual([
+      expect.objectContaining({ reason: "changed_file_count", score: 20 }),
+      expect.objectContaining({ reason: "large_line_delta", score: 60 }),
+      expect.objectContaining({ reason: "docs_or_test_suppressor", detail: "Risk score capped at 25" }),
+    ]);
+  });
+
+  it.each([
+    { count: 3, lines: 999, threshold: "3 file threshold" },
+    { count: 2, lines: 1_000, threshold: "1000 line threshold" },
+  ])("forces high risk at the $threshold with both point components disabled", ({ count, lines, threshold }) => {
+    const size = {
+      highChangedFiles: 3,
+      highChangedLines: 1_000,
+      fileScoring: { interval: 5, pointsPerInterval: 0, cap: 20 },
+      lineScoring: { threshold: 200, points: 0 },
+    };
+    const belowThresholds = scoreSize({ fileCount: 2, additions: 999, size, includeTestFile: true });
+    expect(belowThresholds).toMatchObject({ score: 0, tier: "low" });
+    expect(belowThresholds.components.map((component) => component.reason)).toEqual(["docs_or_test_suppressor"]);
+
+    const escalated = scoreSize({ fileCount: count, additions: lines, size });
+    expect(escalated).toMatchObject({ score: 71, tier: "high" });
+    expect(escalated.components).toEqual([
+      expect.objectContaining({ reason: "large_change_size", score: 71, detail: expect.stringContaining(threshold) }),
+      expect.objectContaining({ reason: "docs_or_test_suppressor", detail: "Risk suppressor ignored for a size-escalated pull request" }),
+    ]);
+  });
+
   it("caps docs-only changes at the low threshold", () => {
     const result = scorePullRequestRisk({
       files: [{ path: "docs/setup.md", additions: 12, deletions: 1 }],

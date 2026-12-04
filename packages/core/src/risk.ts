@@ -1,6 +1,6 @@
 import { minimatch } from "minimatch";
 
-import type { RiskTier, ScoreComponent } from "@triagepilot/contracts";
+import { DEFAULT_RISK_SIZE_SCORING, type RiskTier, type ScoreComponent } from "@triagepilot/contracts";
 
 export const CLASSIFIER_VERSION = "risk-v3";
 
@@ -34,6 +34,15 @@ export interface RiskThresholdConfig {
 export interface RiskSizeConfig {
   highChangedFiles: number;
   highChangedLines: number;
+  fileScoring?: {
+    interval?: number;
+    pointsPerInterval?: number;
+    cap?: number;
+  };
+  lineScoring?: {
+    threshold?: number;
+    points?: number;
+  };
 }
 
 export interface RiskAuthorConfig {
@@ -93,24 +102,35 @@ const TEST_PATH_PATTERNS = ["**/*.spec.ts", "**/*.test.ts", "**/__tests__/**", "
 const AI_BRANCH_PREFIXES = ["codex/", "copilot/", "cursor/", "devin/", "lovable/"];
 const AI_AUTHORS = new Set(["copilot", "copilot-swe-agent", "devin-ai-integration", "lovable"]);
 const AI_COAUTHOR_MARKERS = ["copilot", "codex", "cursor", "devin", "lovable"];
+
 export function scorePullRequestRisk(input: RiskScoringInput): RiskScoringResult {
   const components: ScoreComponent[] = [];
   const { config, files } = input;
   const scoredFiles = files.filter((file) => !isTestPath(file.path));
 
-  if (scoredFiles.length > 0) {
+  const {
+    interval = DEFAULT_RISK_SIZE_SCORING.fileScoring.interval,
+    pointsPerInterval = DEFAULT_RISK_SIZE_SCORING.fileScoring.pointsPerInterval,
+    cap = DEFAULT_RISK_SIZE_SCORING.fileScoring.cap,
+  } = config.size.fileScoring ?? {};
+  const fileScore = Math.min(cap, Math.ceil(scoredFiles.length / interval) * pointsPerInterval);
+  if (fileScore > 0) {
     components.push({
       reason: "changed_file_count",
-      score: Math.min(20, Math.ceil(scoredFiles.length / 5) * 5),
+      score: fileScore,
       detail: `${scoredFiles.length} changed file${scoredFiles.length === 1 ? "" : "s"}`,
     });
   }
 
   const lineDelta = scoredFiles.reduce((sum, file) => sum + file.additions + file.deletions, 0);
-  if (lineDelta >= 200) {
+  const {
+    threshold = DEFAULT_RISK_SIZE_SCORING.lineScoring.threshold,
+    points = DEFAULT_RISK_SIZE_SCORING.lineScoring.points,
+  } = config.size.lineScoring ?? {};
+  if (points > 0 && lineDelta >= threshold) {
     components.push({
       reason: "large_line_delta",
-      score: 15,
+      score: points,
       detail: `${lineDelta} changed lines`,
     });
   }
